@@ -1148,6 +1148,19 @@ def _tree_accept(
                 "distribution; the current speculative algorithm/draft worker "
                 "does not produce one (draft_probs missing or vocab-mismatched)."
             )
+        # The chain kernel reads proposal i - 1 for each draft slot i.
+        if (
+            use_rejection_sampling
+            and mask_rows is not None
+            and (
+                draft_probs.ndim != 3
+                or draft_probs.shape[0] < bs
+                or draft_probs.shape[1] < candidates.shape[1] - 1
+            )
+        ):
+            raise ValueError(
+                "Rejection sampling masks require a proposal per draft slot."
+            )
 
         coins, coins_for_final_sampling = _verify_coins(
             sampling_info=sampling_info,

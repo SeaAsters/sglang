@@ -12,11 +12,11 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def validate_spec_sampling_mask_request(
@@ -34,17 +34,27 @@ def validate_spec_sampling_mask_request(
     ):
         return f"return_sampling_mask with {spec_algorithm.name} requires the CUDA tree verifier."
 
-    if is_eagle:
+    if tree_verify:
         cfg = get_spec()
+        if cfg.speculative_use_rejection_sampling:
+            # Only these workers provide a target-vocabulary proposal for each draft.
+            if spec_algorithm not in (
+                SpeculativeAlgorithm.EAGLE,
+                SpeculativeAlgorithm.EAGLE3,
+            ):
+                return f"{spec_algorithm.name} sampling masks require target-only verification."
+            if (
+                cfg.speculative_use_block_verification
+                or cfg.speculative_eagle_topk != 1
+            ):
+                return (
+                    "EAGLE sampling masks require classic chain rejection verification."
+                )
+
         # The multi-layer worker does not compact a branching tree into
         # output order. A skipped sibling would misalign the returned mask.
-        if cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
+        if is_eagle and cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
             return "Multi-layer EAGLE sampling masks require chain drafting."
-        if (
-            cfg.speculative_use_rejection_sampling
-            and cfg.speculative_use_block_verification
-        ):
-            return "EAGLE sampling masks require classic chain rejection verification."
 
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."

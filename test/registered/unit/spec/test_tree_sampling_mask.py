@@ -114,7 +114,14 @@ class TestTreeSamplingMask(CustomTestCase):
             spec.speculative_eagle_topk = 1
             self.assertIsNone(validate(req, alg.EAGLE))
             spec.speculative_use_rejection_sampling = True
-            self.assertIsNone(validate(req, alg.EAGLE))
+            for member in (alg.EAGLE, alg.EAGLE3, alg.from_string("NEXTN")):
+                self.assertIsNone(validate(req, member))
+            spec.enable_multi_layer_eagle = False
+            for member in (alg.NGRAM, alg.FROZEN_KV_MTP):
+                self.assertIn("target-only", validate(req, member))
+            spec.speculative_eagle_topk = 2
+            self.assertIn("classic chain", validate(req, alg.EAGLE))
+            spec.speculative_eagle_topk = 1
             spec.speculative_use_block_verification = True
             self.assertIn("classic chain", validate(req, alg.EAGLE))
             spec.speculative_use_block_verification = False
