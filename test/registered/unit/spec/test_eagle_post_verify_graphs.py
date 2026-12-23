@@ -560,13 +560,27 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                         want = _eager(batch, verify_input, logits, reference_rng)
                     graphed = i % 3 != 2
                     tree_kernel.reset_mock()
+                    output = SimpleNamespace(
+                        next_token_logits=logits_buf,
+                        next_token_logits_layout=None,
+                        sampling_mask_output=None,
+                    )
+                    # Reuse a greedy key with and without a mask on different rounds.
+                    with_mask = (
+                        graphed and sim_acc_len <= 0 and not fused and i // 3 % 2 == 1
+                    )
+                    if with_mask:
+                        info = batch.sampling_info
+                        info.sampling_mask_batch_indices = torch.tensor(
+                            [bs - 1], device="cuda"
+                        )
+                        info.sampling_support_logprobs_capture_indices = torch.tensor(
+                            [0], device="cuda"
+                        )
                     got = graphs.run(
                         batch=batch,
                         verify_input=verify_input,
-                        logits_output=SimpleNamespace(
-                            next_token_logits=logits_buf,
-                            next_token_logits_layout=None,
-                        ),
+                        logits_output=output,
                         can_run_cuda_graph=graphed,
                     )
                     graphs.join()
@@ -576,6 +590,18 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                         self.assertIsNone(got)
                         got = _eager(batch, verify_input, logits, worker_rng, graphs)
                     rows = want[2].clamp(min=0).long()
+                    mask = output.sampling_mask_output
+                    if with_mask:
+                        n = want[1][-1].item()
+                        self.assertEqual(mask.num_accept_tokens.tolist(), [n])
+                        self.assertTrue(
+                            torch.equal(mask.token_ids[0, :n, 0], want[0][rows[-1, :n]])
+                        )
+                        self.assertEqual(
+                            mask.support_logprobs.count_nonzero().item(), 0
+                        )
+                    else:
+                        self.assertIsNone(mask)
                     with self.subTest(bs=bs, round=i):
                         if not graphed:
                             # the chain a replay takes, forced or not, not the tree

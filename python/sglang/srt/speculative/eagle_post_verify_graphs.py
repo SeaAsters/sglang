@@ -36,6 +36,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_utils import eagle_sample
+from sglang.srt.utils.log_utils import print_info_once
 
 if TYPE_CHECKING:
     from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn
@@ -143,7 +144,7 @@ class EaglePostVerifyGraphs:
         )
         if key is None:
             return None
-        return self._graphs.run(
+        outputs = self._graphs.run(
             key=key,
             inputs=_post_verify_inputs(
                 batch, verify_input, self._verify_state_slots(batch)
@@ -153,6 +154,18 @@ class EaglePostVerifyGraphs:
             ),
             sim_max_len=verify_input.max_tree_depth,
         )
+        info = batch.sampling_info
+        if outputs is not None and info.sampling_mask_batch_indices is not None:
+            from sglang.srt.speculative.spec_sampling_mask import (
+                build_tree_sampling_mask,
+            )
+
+            # Only greedy masks reach replay. Opt-in rows can change between replays.
+            predict, accept_lens, accept_index = outputs[:3]
+            logits_output.sampling_mask_output = build_tree_sampling_mask(
+                info, None, predict, accept_index, accept_lens, max_tokens=1
+            )
+        return outputs
 
     def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
         """The verify forward's state slots, which the mamba commit writes; None
@@ -221,14 +234,18 @@ class EaglePostVerifyGraphs:
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
             or info.facts.edits_logits
-            # The replayed result does not carry a sampling mask.
-            or info.sampling_mask_batch_indices is not None
             # the replayed sampling info carries no seeds and no min-p
             or info.facts.seeded
             or info.facts.need_min_p
             # compute_spec_logprobs reads the gathered logits off logits_output
             or (batch.return_logprob and is_vocab_sharded)
         ):
+            return None
+        if info.sampling_mask_batch_indices is not None and not info.facts.all_greedy:
+            print_info_once(
+                "Using eager EAGLE post-verify for sampled batches with sampling "
+                "masks because replay does not return target probabilities."
+            )
             return None
         return (
             len(batch.seq_lens),
