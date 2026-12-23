@@ -13,6 +13,7 @@ maybe_stub_sgl_kernel()
 
 # Import runtime modules after installing the CPU kernel stub.
 from sglang.srt.layers.logits_processor import SamplingMaskStatus
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import spec_sampling_mask
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import build_tree_sampling_mask
@@ -37,6 +38,7 @@ class TestTreeSamplingMask(CustomTestCase):
                 out = build_tree_sampling_mask(
                     SimpleNamespace(
                         sampling_mask_batch_indices=torch.tensor([0, 2]),
+                        facts=SamplingFacts(),
                         top_ks=torch.tensor([3, 3, 3]),
                         sampling_support_logprobs_capture_indices=torch.tensor([0]),
                     ),
@@ -48,6 +50,7 @@ class TestTreeSamplingMask(CustomTestCase):
                     target_ids=ids,
                 )
                 self.assertEqual(out.num_accept_tokens.tolist(), [2, 1])
+                self.assertEqual(out.token_ids.dtype, torch.int32)
                 self.assertTrue(out.token_ids.is_contiguous())
                 self.assertTrue(out.support_logprobs.is_contiguous())
                 self.assertEqual(out.lengths[0, :2].tolist(), [2, 1])
@@ -65,6 +68,26 @@ class TestTreeSamplingMask(CustomTestCase):
                     out.selected_logprobs[0, :2].exp(), torch.tensor([0.4, 1.0])
                 )
                 self.assertAlmostEqual(out.selected_logprobs[1, 0].exp().item(), 0.75)
+
+    def test_mixed_greedy_mask_keeps_int32_ids_and_exact_zero_logprob(self):
+        out = build_tree_sampling_mask(
+            SimpleNamespace(
+                sampling_mask_batch_indices=torch.tensor([0, 1]),
+                facts=SamplingFacts(any_greedy=True),
+                top_ks=torch.tensor([2, 1]),
+                sampling_support_logprobs_capture_indices=torch.tensor([1]),
+            ),
+            torch.tensor([[[0.75, 0.25]], [[0.0, 1.0000001]]]),
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([[0], [1]]),
+            torch.tensor([1, 1]),
+            max_tokens=2,
+        )
+        self.assertEqual(out.token_ids.dtype, torch.int32)
+        self.assertEqual(out.lengths.tolist(), [[2], [1]])
+        self.assertEqual(out.token_ids[1, 0, 0].item(), 1)
+        self.assertEqual(out.selected_logprobs[1, 0].item(), 0.0)
+        self.assertEqual(out.support_logprobs[0, 0, 0].item(), 0.0)
 
     def test_greedy_chain_includes_bonus_and_ignores_unfilled_slots(self):
         out = build_tree_sampling_mask(
@@ -138,6 +161,7 @@ class TestTreeSamplingMask(CustomTestCase):
         out = build_tree_sampling_mask(
             SimpleNamespace(
                 sampling_mask_batch_indices=torch.tensor([0]),
+                facts=SamplingFacts(),
                 top_ks=torch.tensor([2]),
                 sampling_support_logprobs_capture_indices=None,
             ),

@@ -1304,7 +1304,8 @@ def _tree_accept(
             get_exec().features.sampling_mask_max_tokens,
             target_ids=mask_target_ids,
         )
-        sync_tree_sampling_mask_status(logits_output.sampling_mask_output.statuses)
+        if not greedy:
+            sync_tree_sampling_mask_status(logits_output.sampling_mask_output.statuses)
     return predict, accept_lens, accept_index
 
 

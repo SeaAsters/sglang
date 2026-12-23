@@ -193,7 +193,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 greedy_rows = greedy_mask[:, None]
                 support_tokens = torch.where(
                     greedy_rows[:, :, None],
-                    output_tokens[:, :, None],
+                    output_tokens[:, :, None].to(support_tokens.dtype),
                     support_tokens,
                 )
                 support_lens = torch.where(
@@ -249,7 +249,11 @@ def build_tree_sampling_mask(
         batch_indices=sampling_info.sampling_mask_batch_indices,
         max_top_k=max_tokens + 1,
         # Renormalization can leave a greedy row's only token just below probability 1.
-        greedy_mask=None if target_probs is None else sampling_info.top_ks <= 1,
+        greedy_mask=(
+            sampling_info.top_ks <= 1
+            if target_probs is not None and sampling_info.facts.any_greedy
+            else None
+        ),
         support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
     )
     output = capture.build_output(
