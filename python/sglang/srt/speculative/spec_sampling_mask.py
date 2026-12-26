@@ -8,6 +8,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import SamplingMaskOutput, SamplingMaskStatus
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
@@ -58,6 +59,9 @@ def validate_spec_sampling_mask_request(
 
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
+
+    if req.sampling_params.top_k == TOP_K_ALL:
+        return f"{spec_algorithm.name} sampling masks require a finite top_k."
 
     if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
         return (

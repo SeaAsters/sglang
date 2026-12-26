@@ -14,6 +14,7 @@ maybe_stub_sgl_kernel()
 # Import runtime modules after installing the CPU kernel stub.
 from sglang.srt.layers.logits_processor import SamplingMaskStatus
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative import spec_sampling_mask
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import build_tree_sampling_mask
@@ -132,6 +133,13 @@ class TestTreeSamplingMask(CustomTestCase):
                     self.assertIsNone(validate(req, alg.from_string(name)))
             for member in (alg.UNO, alg.STANDALONE):
                 self.assertIn("not supported", validate(req, member))
+            top_p_only = SimpleNamespace(
+                sampling_params=SimpleNamespace(top_k=TOP_K_ALL, top_p=0.9, min_p=0.0)
+            )
+            for member in (alg.EAGLE, alg.NGRAM):
+                error = validate(top_p_only, member)
+                self.assertIn(member.name, error)
+                self.assertIn("finite top_k", error)
             spec.enable_multi_layer_eagle = True
             self.assertIn("chain drafting", validate(req, alg.EAGLE))
             spec.speculative_eagle_topk = 1
