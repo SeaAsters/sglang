@@ -195,16 +195,25 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 )
             if greedy_mask is not None:
                 greedy_rows = greedy_mask[:, None]
-                support_tokens = torch.where(
-                    greedy_rows[:, :, None],
-                    output_tokens[:, :, None].to(support_tokens.dtype),
-                    support_tokens,
-                )
-                support_lens = torch.where(
-                    greedy_rows,
-                    torch.ones_like(support_lens),
-                    support_lens,
-                )
+                if accept_index is not None:
+                    # The tree verifier can keep ties at k=1. Only correct
+                    # roundoff for a singleton that contains the committed token.
+                    greedy_rows = (
+                        greedy_rows
+                        & (support_lens == 1)
+                        & torch.isfinite(selected_logprobs)
+                    )
+                else:
+                    support_tokens = torch.where(
+                        greedy_rows[:, :, None],
+                        output_tokens[:, :, None].to(support_tokens.dtype),
+                        support_tokens,
+                    )
+                    support_lens = torch.where(
+                        greedy_rows,
+                        torch.ones_like(support_lens),
+                        support_lens,
+                    )
                 selected_logprobs = torch.where(
                     greedy_rows,
                     torch.zeros_like(selected_logprobs),

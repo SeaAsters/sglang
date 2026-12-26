@@ -594,14 +594,15 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                         next_token_logits_layout=None,
                         sampling_mask_output=None,
                     )
-                    # Reuse a greedy key with and without a mask on different rounds.
+                    # Reuse one greedy key with different opt-in rows and no mask.
                     with_mask = (
                         graphed and sim_acc_len <= 0 and not fused and i // 3 % 2 == 1
                     )
                     if with_mask:
                         info = batch.sampling_info
+                        row = 0 if i % 3 == 0 else bs - 1
                         info.sampling_mask_batch_indices = torch.tensor(
-                            [bs - 1], device="cuda"
+                            [row], device="cuda"
                         )
                         info.sampling_support_logprobs_capture_indices = torch.tensor(
                             [0], device="cuda"
@@ -621,10 +622,16 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     rows = want[2].clamp(min=0).long()
                     mask = output.sampling_mask_output
                     if with_mask:
-                        n = want[1][-1].item()
+                        n = want[1][row].item()
                         self.assertEqual(mask.num_accept_tokens.tolist(), [n])
+                        self.assertEqual(mask.lengths[0, :n].tolist(), [1] * n)
                         self.assertTrue(
-                            torch.equal(mask.token_ids[0, :n, 0], want[0][rows[-1, :n]])
+                            torch.equal(
+                                mask.token_ids[0, :n, 0], want[0][rows[row, :n]]
+                            )
+                        )
+                        self.assertEqual(
+                            mask.selected_logprobs.count_nonzero().item(), 0
                         )
                         self.assertEqual(
                             mask.support_logprobs.count_nonzero().item(), 0

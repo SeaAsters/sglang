@@ -70,25 +70,34 @@ class TestTreeSamplingMask(CustomTestCase):
                 )
                 self.assertAlmostEqual(out.selected_logprobs[1, 0].exp().item(), 0.75)
 
-    def test_mixed_greedy_mask_keeps_int32_ids_and_exact_zero_logprob(self):
+    def test_mixed_greedy_mask_only_corrects_singletons(self):
+        # A top-k cutoff tie can leave two candidates even at k=1. The last
+        # row simulates a committed token outside the local target support.
         out = build_tree_sampling_mask(
             SimpleNamespace(
-                sampling_mask_batch_indices=torch.tensor([0, 1]),
+                sampling_mask_batch_indices=torch.arange(4),
                 facts=SamplingFacts(any_greedy=True),
-                top_ks=torch.tensor([2, 1]),
-                sampling_support_logprobs_capture_indices=torch.tensor([1]),
+                top_ks=torch.tensor([2, 1, 1, 1]),
+                sampling_support_logprobs_capture_indices=torch.tensor([1, 2]),
             ),
-            torch.tensor([[[0.75, 0.25]], [[0.0, 1.0000001]]]),
-            torch.tensor([0, 1], dtype=torch.int32),
-            torch.tensor([[0], [1]]),
-            torch.tensor([1, 1]),
+            torch.tensor(
+                [[[0.75, 0.25]], [[0.0, 1.0000001]], [[0.5, 0.5]], [[1.0, 0.0]]]
+            ),
+            torch.tensor([0, 1, 1, 1], dtype=torch.int32),
+            torch.arange(4).view(4, 1),
+            torch.ones(4, dtype=torch.int32),
             max_tokens=2,
         )
         self.assertEqual(out.token_ids.dtype, torch.int32)
-        self.assertEqual(out.lengths.tolist(), [[2], [1]])
+        self.assertEqual(out.lengths.tolist(), [[2], [1], [2], [1]])
         self.assertEqual(out.token_ids[1, 0, 0].item(), 1)
         self.assertEqual(out.selected_logprobs[1, 0].item(), 0.0)
         self.assertEqual(out.support_logprobs[0, 0, 0].item(), 0.0)
+        self.assertAlmostEqual(out.selected_logprobs[2, 0].exp().item(), 0.5)
+        torch.testing.assert_close(
+            out.support_logprobs[1, 0].exp(), torch.full((2,), 0.5)
+        )
+        self.assertEqual(out.statuses[3, 0].item(), SamplingMaskStatus.INVALID)
 
     def test_greedy_chain_includes_bonus_and_ignores_unfilled_slots(self):
         out = build_tree_sampling_mask(
