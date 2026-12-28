@@ -206,7 +206,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 else:
                     support_tokens = torch.where(
                         greedy_rows[:, :, None],
-                        output_tokens[:, :, None].to(support_tokens.dtype),
+                        output_tokens[:, :, None],
                         support_tokens,
                     )
                     support_lens = torch.where(
@@ -233,6 +233,11 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             int(SamplingMaskStatus.OK),
             int(SamplingMaskStatus.INVALID),
         ).to(torch.int8)
+        if accept_index is not None and greedy_mask is not None:
+            # A greedy mask must describe exactly one token, even at a cutoff tie.
+            statuses.masked_fill_(
+                greedy_mask[:, None] & (support_lens != 1), SamplingMaskStatus.INVALID
+            )
         return SamplingMaskOutput(
             token_ids=support_tokens,
             lengths=support_lens,

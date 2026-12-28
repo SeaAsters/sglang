@@ -70,7 +70,7 @@ class TestTreeSamplingMask(CustomTestCase):
                 )
                 self.assertAlmostEqual(out.selected_logprobs[1, 0].exp().item(), 0.75)
 
-    def test_mixed_greedy_mask_only_corrects_singletons(self):
+    def test_mixed_greedy_mask_rejects_ties_and_missing_tokens(self):
         # A top-k cutoff tie can leave two candidates even at k=1. The last
         # row simulates a committed token outside the local target support.
         out = build_tree_sampling_mask(
@@ -93,11 +93,15 @@ class TestTreeSamplingMask(CustomTestCase):
         self.assertEqual(out.token_ids[1, 0, 0].item(), 1)
         self.assertEqual(out.selected_logprobs[1, 0].item(), 0.0)
         self.assertEqual(out.support_logprobs[0, 0, 0].item(), 0.0)
-        self.assertAlmostEqual(out.selected_logprobs[2, 0].exp().item(), 0.5)
-        torch.testing.assert_close(
-            out.support_logprobs[1, 0].exp(), torch.full((2,), 0.5)
+        self.assertEqual(
+            out.statuses[:, 0].tolist(),
+            [
+                SamplingMaskStatus.OK,
+                SamplingMaskStatus.OK,
+                SamplingMaskStatus.INVALID,
+                SamplingMaskStatus.INVALID,
+            ],
         )
-        self.assertEqual(out.statuses[3, 0].item(), SamplingMaskStatus.INVALID)
 
     def test_greedy_chain_includes_bonus_and_ignores_unfilled_slots(self):
         out = build_tree_sampling_mask(
