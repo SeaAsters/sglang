@@ -199,23 +199,30 @@ class TestTreeSamplingMask(CustomTestCase):
         from sglang.srt.speculative.eagle_utils import sync_tree_sampling_mask_status
 
         parallel = SimpleNamespace(
-            attn_tp_group=SimpleNamespace(world_size=1),
+            attn_tp_group=SimpleNamespace(world_size=2, device_group="tp"),
             attn_cp_size=2,
             attn_cp_group=SimpleNamespace(world_size=2, device_group="cp"),
         )
-        statuses = torch.zeros((1, 2), dtype=torch.int8)
+        ok = SamplingMaskStatus.OK
+        overflow = SamplingMaskStatus.OVERFLOW
+        invalid = SamplingMaskStatus.INVALID
+        statuses = torch.tensor([[ok, overflow, invalid]], dtype=torch.int8)
+        peers = {"tp": [[overflow, ok, ok]], "cp": [[ok, invalid, ok]]}
+
+        def all_reduce(tensor, *, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.MAX)
+            torch.maximum(tensor, tensor.new_tensor(peers[group]), out=tensor)
+
         with (
             patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             patch(
                 "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
                 return_value=True,
             ),
-            patch.object(torch.distributed, "all_reduce") as reduce,
+            patch.object(torch.distributed, "all_reduce", all_reduce),
         ):
             sync_tree_sampling_mask_status(statuses)
-        reduce.assert_called_once_with(
-            statuses, op=torch.distributed.ReduceOp.MAX, group="cp"
-        )
+        self.assertEqual(statuses.tolist(), [[overflow, invalid, invalid]])
 
 
 if __name__ == "__main__":
