@@ -649,6 +649,7 @@ class HostKVCache(abc.ABC):
     def _release_host_buffers(self) -> None:
         """Drop every host buffer and view; unregister pinned CUDA/ROCm memory."""
         self._host_cleanup_pending = True
+        self.allocator.retry_pending_unregister()
         seen_ptrs = set()
         for attr in self._host_derived_attr_names():
             if getattr(self, attr, None) is not None:

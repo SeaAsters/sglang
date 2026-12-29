@@ -138,9 +138,14 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
 
 
 def _can_coordinate_hicache() -> bool:
-    # PP stages and locally controlled DP shards handle the request in
-    # different iterations. They cannot sample one budget before allocating.
-    return get_parallel().pp_size == 1 and not is_control_broadcast_local()
+    # Independent DP replicas, PP stages and locally controlled attention
+    # shards cannot sample one host budget before any of them starts allocating.
+    parallel = get_parallel()
+    return (
+        parallel.dp_size == 1
+        and parallel.pp_size == 1
+        and not is_control_broadcast_local()
+    )
 
 
 def _hicache_step(scheduler, operation, budget=None):
@@ -639,8 +644,8 @@ class SchedulerWeightUpdaterManager:
                 self._hicache_release_pending = _can_coordinate_hicache()
                 if not self._hicache_release_pending:
                     logger.warning(
-                        "Keeping HiCache host memory resident with pipeline parallelism "
-                        "or local DP control broadcast."
+                        "Keeping HiCache host memory resident with DP replicas, "
+                        "pipeline parallelism or local DP control broadcast."
                     )
 
         # A host offload may fail after device KV is already paused. Retry

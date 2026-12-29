@@ -38,6 +38,12 @@ class HostTensorAllocator:
         """Initialize the HostTensorAllocator."""
         self.dtype = None
         self.dims = None
+        self._pending_registration: torch.Tensor | None = None
+
+    def retry_pending_unregister(self) -> None:
+        if self._pending_registration is not None:
+            _cuda_host_unregister(self._pending_registration, strict=True)
+            self._pending_registration = None
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
@@ -565,9 +571,18 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+    if pin_memory:
+        allocator.retry_pending_unregister()
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
-        _cuda_host_register(buffer, registration_granularity_bytes)
+        try:
+            _cuda_host_register(buffer, registration_granularity_bytes)
+        except Exception:
+            # A failed registration can leave chunks pinned before the caller
+            # receives the tensor. Keep its mapping alive across cleanup retries.
+            if getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None):
+                allocator._pending_registration = buffer
+            raise
     return buffer
 
 

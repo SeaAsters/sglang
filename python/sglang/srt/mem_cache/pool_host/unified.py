@@ -308,7 +308,10 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         pool that offloads alone keeps its siblings' pages mapped.
         """
         with self.lock:
-            if self._destroyed or self._host_memory_released:
+            if self._destroyed:
+                return
+            self.allocator.retry_pending_unregister()
+            if self._host_memory_released:
                 return
             self.clear()
             self._shared_backing.release_memory_occupation(self.pool_label)

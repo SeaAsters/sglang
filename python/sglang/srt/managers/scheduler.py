@@ -3286,9 +3286,11 @@ class Scheduler(
     def maybe_init_kv_release_gate(self) -> None:
         """Hold generation and embedding inputs while the KV cache is released."""
         self.kv_release_gate: Optional[KVReleaseGate] = None
-        # Only the memory saver unmaps a released KV cache; without it the
-        # inputs may run.
-        if not get_exec().features.enable_memory_saver:
+        # A request may need host checkpoint slots even when device KV stays mapped.
+        if not (
+            get_exec().features.enable_memory_saver
+            or (get_memory().release_hicache and self.enable_hierarchical_cache)
+        ):
             return
         self.kv_release_gate = KVReleaseGate(
             offload_tags=self.weight_updater.offload_tags
