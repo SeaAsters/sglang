@@ -294,26 +294,32 @@ class TestMhaHostRelease(CustomTestCase):
             ):
                 self.assertIsNone(group.releasable_mha_pool())
         self.assertIs(group.releasable_mha_pool(), pool)
-        pool.release_memory_occupation()
-        pool.resume_memory_occupation(pool.prepare_resume_memory_occupation())
-        host_ids = pool.alloc(device.page_size)
-        device_ids = torch.arange(device.page_size)
         k, v = device.get_hicache_transfer_buffers()
-        k.fill_(3)
-        v.fill_(7)
-        torch.npu.synchronize()
-        pool.backup_from_device_all_layer(device, host_ids, device_ids, "kernel_ascend")
-        torch.npu.synchronize()
-        k.zero_()
-        v.zero_()
-        torch.npu.synchronize()
-        for layer in range(device.layer_num):
-            pool.load_to_device_per_layer(
-                device, host_ids, device_ids, layer, "kernel_ascend"
+        device_ids = torch.arange(device.page_size)
+        for cycle in range(2):
+            if cycle:
+                pool.release_memory_occupation()
+                pool.resume_memory_occupation(pool.prepare_resume_memory_occupation())
+            host_ids = pool.alloc(device.page_size)
+            for layer in range(device.layer_num):
+                k[layer].fill_(3 + layer + cycle)
+                v[layer].fill_(7 + layer + cycle)
+            torch.npu.synchronize()
+            pool.backup_from_device_all_layer(
+                device, host_ids, device_ids, "kernel_ascend"
             )
-        torch.npu.synchronize()
-        self.assertTrue((k[:, 0] == 3).all().item())
-        self.assertTrue((v[:, 0] == 7).all().item())
+            torch.npu.synchronize()
+            k.zero_()
+            v.zero_()
+            torch.npu.synchronize()
+            for layer in range(device.layer_num):
+                pool.load_to_device_per_layer(
+                    device, host_ids, device_ids, layer, "kernel_ascend"
+                )
+            torch.npu.synchronize()
+            for layer in range(device.layer_num):
+                self.assertTrue((k[layer, 0] == 3 + layer + cycle).all().item())
+                self.assertTrue((v[layer, 0] == 7 + layer + cycle).all().item())
 
 
 class TestReserveMlaSplit(CustomTestCase):

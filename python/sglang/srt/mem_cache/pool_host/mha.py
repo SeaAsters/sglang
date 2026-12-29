@@ -290,6 +290,14 @@ class MHATokenToKVPoolHost(HostKVCache):
                 )
         self.target_layer_num = len(buffer_info.buffers.k)
         self._transfer_device = buffer_info.device
+        if self._transfer_device.type == "npu":
+            from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+                ascendc_io_enabled,
+            )
+
+            # Match the controller's index placement. Only registered host
+            # memory is addressable by the AscendC exchange kernel.
+            self._npu_transfer_impl = "auto" if ascendc_io_enabled() else "torch_native"
         self.dtype = buffer_info.dtype
         self.head_dim = buffer_info.head_dim
         self.v_head_dim = buffer_info.v_head_dim
@@ -749,7 +757,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         page_size=self.page_size,
                         device_layer_id=local_layer,
                         host_layer_id=local_layer,
-                        impl="auto",
+                        impl=self._npu_transfer_impl,
                     )
                     break
             else:
@@ -910,7 +918,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         device_v=device_v,
                         host_v=host_v,
                         page_size=self.page_size,
-                        impl="auto",
+                        impl=self._npu_transfer_impl,
                     )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
