@@ -2,16 +2,24 @@
 
 import sys
 import unittest
+import weakref
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.mem_cache.device_pool_info import MLABufferInfo, MLASplitBuffers
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base
 from sglang.srt.mem_cache.pool_host import npu_host_memory as hm
+from sglang.srt.mem_cache.pool_host.mha_mxfp8 import (
+    NPUModelSlimMXFP8KDynamicVPerChannelHost,
+)
+from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.test.ci.ci_register import register_npu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
@@ -253,6 +261,166 @@ class TestGetHostMemoryBackend(CustomTestCase):
         ):
             backend = hm.get_host_memory_backend()
         self.assertIsInstance(backend, hm.AclHostMemoryBackend)
+
+
+class TestNpuHostPoolLifecycle(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(
+            self, patch.dict("os.environ", {"SGLANG_HICACHE_HOST_MEM_BACKEND": "torch"})
+        )
+        enter_scope(self, patch.object(hm, "_backend", None))
+
+    def _split_pool(self, layout):
+        native = MLASplitBuffers(
+            k=torch.empty((3, 5, 16, 1, 512), dtype=torch.bfloat16, device="npu"),
+            v=torch.empty((3, 5, 16, 1, 64), dtype=torch.bfloat16, device="npu"),
+            index_k=torch.empty((2, 5, 4, 1, 128), dtype=torch.uint8, device="npu"),
+            index_scales=torch.empty(
+                (2, 5, 4, 1, 2, 2), dtype=torch.uint8, device="npu"
+            ),
+            index_layer_indices=(0, 1),
+            k_width=512,
+            v_width=64,
+            index_width=128,
+        )
+        info = MLABufferInfo(
+            buffers=native,
+            native_buffers=lambda: native,
+            data_ptrs=None,
+            layer_indices=(0, 1, 2),
+            device_layer_num=3,
+            page_size=16,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            kv_cache_dim=576,
+            dtype=native.k.dtype,
+            device=native.k.device,
+        )
+        pool = MLATokenToKVPoolHost(
+            info,
+            host_to_device_ratio=0,
+            host_size=0,
+            page_size=16,
+            layout=layout,
+            device_capacity_tokens=80,
+            start_layer=0,
+            end_layer=3,
+            target_layer_num=3,
+            host_token_capacity=80,
+            io_backend="kernel_ascend",
+        )
+        self.addCleanup(pool.destroy)
+        return pool
+
+    def test_registered_npu_allocator_keeps_host_pool_resident(self):
+        pool = self._split_pool("page_first_kv_split")
+        group = HostPoolGroup([PoolEntry(PoolName.KV, pool, None, lambda layer: layer)])
+        original = pool.k_buffer
+        for backend in (hm.AclHostMemoryBackend(), hm.MemfabricHostMemoryBackend()):
+            name = type(backend).__name__
+            with (
+                self.subTest(backend=name),
+                patch.object(hm, "_backend", backend),
+                self.assertLogs(
+                    "sglang.srt.mem_cache.pool_host.group", level="WARNING"
+                ) as logs,
+            ):
+                group.release_memory_occupation()
+                self.assertIn(name, logs.output[0])
+                self.assertFalse(group.memory_occupation_released)
+                group.resume_memory_occupation()
+                self.assertIs(pool.k_buffer, original)
+
+    def test_modelslim_release_rebuilds_k_scales(self):
+        device = MHATokenToKVPool(
+            size=4,
+            page_size=2,
+            dtype=torch.float16,
+            head_num=1,
+            head_dim=64,
+            layer_num=2,
+            device="npu",
+            enable_memory_saver=False,
+        )
+        pool = NPUModelSlimMXFP8KDynamicVPerChannelHost(
+            buffer_info=device.get_device_pool_infos()[0].buffer_info,
+            host_to_device_ratio=2,
+            host_size=0,
+            page_size=2,
+            layout="page_first_direct",
+            pin_memory=True,
+            device="cpu",
+            device_capacity_tokens=device.size,
+            start_layer=0,
+            end_layer=2,
+        )
+        self.addCleanup(pool.destroy)
+        scales = weakref.ref(pool.k_scale_host)
+        shape = pool.k_scale_host.shape
+        pool.release_memory_occupation()
+        self.assertIsNone(scales())
+        pool.resume_memory_occupation()
+        self.assertEqual(pool.k_scale_host.shape, shape)
+
+    def test_release_drops_native_npu_bindings_in_both_layouts(self):
+        for layout in ("page_first_kv_split", "layer_first_kv_split"):
+            with self.subTest(layout=layout):
+                pool = self._split_pool(layout)
+                required = sum(
+                    buf.nbytes
+                    for buf in (
+                        pool.k_buffer,
+                        pool.v_buffer,
+                        pool.index_k_buffer,
+                        pool.index_k_scale_buffer,
+                    )
+                )
+
+                def owner_ref(tensor):
+                    while tensor._base is not None:
+                        tensor = tensor._base
+                    return weakref.ref(tensor)
+
+                owners = [
+                    owner_ref(buffer)
+                    for buffer in (
+                        pool.k_buffer,
+                        pool.v_buffer,
+                        pool.index_k_buffer,
+                        pool.index_k_scale_buffer,
+                    )
+                ]
+                pool.release_memory_occupation()
+                for name in (
+                    "_npu_pool_bindings",
+                    "_npu_layer_bindings",
+                    "_npu_indexer_layer_bindings",
+                ):
+                    self.assertIsNone(getattr(pool, name), name)
+                self.assertTrue(all(ref() is None for ref in owners))
+                with (
+                    base.host_memory_budget_scope(required - 1),
+                    self.assertRaisesRegex(ValueError, "Not enough host memory"),
+                ):
+                    pool.resume_memory_occupation()
+                self.assertEqual(pool.available_size(), 0)
+                with base.host_memory_budget_scope(required):
+                    pool.resume_memory_occupation()
+                self.assertEqual(pool.available_size(), pool.size)
+                self.assertIs(
+                    pool._npu_layer_bindings[0]["host_k"].untyped_storage(),
+                    pool.k_buffer.untyped_storage(),
+                )
+                backup = pool._npu_pool_bindings[0][5]
+                self.assertIs(
+                    backup["host_k"].untyped_storage(),
+                    pool.index_k_buffer.untyped_storage(),
+                )
+                self.assertIs(
+                    backup["host_index_k_scale"].untyped_storage(),
+                    pool.index_k_scale_buffer.untyped_storage(),
+                )
 
 
 class TestReserveMlaSplit(CustomTestCase):

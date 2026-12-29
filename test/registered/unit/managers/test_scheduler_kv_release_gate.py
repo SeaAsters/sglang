@@ -124,23 +124,38 @@ class TestKVReleaseGate(CustomTestCase):
 
     def test_host_only_release_holds_requests_until_resume(self):
         """A late request can need a host checkpoint even with device KV resident."""
-        tags = {GPU_MEMORY_TYPE_KV_CACHE}
-        scheduler = _scheduler(tags)
-        scheduler.weight_updater = SimpleNamespace(offload_tags=tags)
-        scheduler.enable_hierarchical_cache = True
-        with published_topology(
-            enable_memory_saver=False, enable_hierarchical_cache=True, release_hicache=True
-        ):
-            scheduler.maybe_init_kv_release_gate()
-            request = _generate("late")
-            resume = ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
-            scheduler.request_receiver.recv_requests.return_value = [request, resume]
-            scheduler.ingest_requests()
-            self.assertEqual(_dispatched(scheduler), [resume])
-            tags.clear()
-            scheduler.request_receiver.recv_requests.return_value = []
-            scheduler.ingest_requests()
-            self.assertEqual(_dispatched(scheduler), [resume, request])
+        for hierarchical, backup in ((True, None), (False, "host_pool")):
+            with (
+                self.subTest(hierarchical=hierarchical, backup=backup),
+                published_topology(
+                    enable_memory_saver=False,
+                    enable_hierarchical_cache=hierarchical,
+                    release_hicache=True,
+                    disaggregation_mode="null" if hierarchical else "decode",
+                    disaggregation_decode_retraction_backup=backup,
+                ),
+            ):
+                tags = {GPU_MEMORY_TYPE_KV_CACHE}
+                scheduler = _scheduler(tags)
+                scheduler.weight_updater = SimpleNamespace(offload_tags=tags)
+                scheduler.enable_hierarchical_cache = hierarchical
+                scheduler.maybe_init_kv_release_gate()
+                request = _generate("late")
+                resume = ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
+                scheduler.request_receiver.recv_requests.return_value = [
+                    request,
+                    resume,
+                ]
+                scheduler.ingest_requests()
+                self.assertEqual(_dispatched(scheduler), [resume])
+
+                # A failed resume leaves KV in offload_tags until a successful retry.
+                scheduler.request_receiver.recv_requests.return_value = []
+                scheduler.ingest_requests()
+                self.assertEqual(_dispatched(scheduler), [resume])
+                tags.clear()
+                scheduler.ingest_requests()
+                self.assertEqual(_dispatched(scheduler), [resume, request])
 
     def test_a_held_request_can_still_be_aborted(self):
         """An abort applies now to the live requests and again behind the held

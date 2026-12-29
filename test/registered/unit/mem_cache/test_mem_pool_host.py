@@ -48,13 +48,8 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.mha_mxfp8 import (
     MHATokenToKVPoolMXFP8Host,
-    NPUModelSlimMXFP8KDynamicVPerChannelHost,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
-from sglang.srt.mem_cache.pool_host.npu_host_memory import (
-    AclHostMemoryBackend,
-    MemfabricHostMemoryBackend,
-)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -99,26 +94,6 @@ class TestHostKVCache(CustomTestCase):
         group.resume_memory_occupation()
         self.assertIs(self.host_pool.kv_buffer, original)
         self.assertFalse(group.memory_occupation_released)
-
-    def test_registered_npu_allocator_keeps_host_pool_resident(self):
-        group = self._lifecycle_group()
-        original = self.host_pool.kv_buffer
-        target = "sglang.srt.mem_cache.pool_host.group"
-        for backend in (AclHostMemoryBackend(), MemfabricHostMemoryBackend()):
-            name = type(backend).__name__
-            with (
-                self.subTest(backend=name),
-                unittest.mock.patch(target + ".is_npu", return_value=True),
-                unittest.mock.patch(
-                    target + ".get_host_memory_backend",
-                    return_value=backend,
-                ),
-                self.assertLogs(target, level="WARNING") as logs,
-            ):
-                group.release_memory_occupation()
-                self.assertIn(name, logs.output[0])
-                group.resume_memory_occupation()
-                self.assertIs(self.host_pool.kv_buffer, original)
 
     @unittest.mock.patch(
         "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
@@ -179,37 +154,6 @@ class TestHostKVCache(CustomTestCase):
             write_back_staging=self.device_pool.hicache_write_back_staging,
         )
 
-    def test_modelslim_release_rebuilds_k_scales(self):
-        device = MHATokenToKVPool(
-            size=4,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=1,
-            head_dim=64,
-            layer_num=2,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        pool = NPUModelSlimMXFP8KDynamicVPerChannelHost(
-            buffer_info=device.get_device_pool_infos()[0].buffer_info,
-            host_to_device_ratio=2,
-            host_size=0,
-            page_size=2,
-            layout="page_first_direct",
-            pin_memory=False,
-            device="cpu",
-            device_capacity_tokens=device.size,
-            start_layer=0,
-            end_layer=2,
-        )
-        self.addCleanup(pool.destroy)
-        scales = weakref.ref(pool.k_scale_host)
-        shape = pool.k_scale_host.shape
-        pool.release_memory_occupation()
-        self.assertIsNone(scales())
-        pool.resume_memory_occupation()
-        self.assertEqual(pool.k_scale_host.shape, shape)
-
     @unittest.mock.patch(
         "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
     )
@@ -225,7 +169,9 @@ class TestHostKVCache(CustomTestCase):
             with (
                 self.subTest(allocator=type(allocator).__name__),
                 unittest.mock.patch.object(self.host_pool, "allocator", allocator),
-                self.assertLogs("sglang.srt.mem_cache.pool_host.group", level="WARNING"),
+                self.assertLogs(
+                    "sglang.srt.mem_cache.pool_host.group", level="WARNING"
+                ),
             ):
                 group.release_memory_occupation()
                 self.assertFalse(group.memory_occupation_released)
@@ -385,7 +331,9 @@ class TestHostKVCache(CustomTestCase):
                 "get_memory",
                 return_value=SimpleNamespace(release_hicache=True),
             ),
-            updater.get_parallel().override(pp_size=1, dp_size=1, attn_dp_enabled=False),
+            updater.get_parallel().override(
+                pp_size=1, dp_size=1, attn_dp_enabled=False
+            ),
             unittest.mock.patch.object(base, "ranks_per_host", return_value=2),
             unittest.mock.patch.object(
                 base, "available_host_memory_bytes", side_effect=sample
@@ -2082,63 +2030,6 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             host_token_capacity=80,
         )
 
-    def test_release_drops_native_npu_bindings_in_both_layouts(self):
-        for layout in ("page_first_kv_split", "layer_first_kv_split"):
-            with self.subTest(layout=layout):
-                pool = self._pool(index_page_size=4, layout=layout)
-                self.addCleanup(pool.destroy)
-                native = MLASplitBuffers(
-                    k=torch.empty((3, 5, 16, 1, 512), dtype=torch.bfloat16),
-                    v=torch.empty((3, 5, 16, 1, 64), dtype=torch.bfloat16),
-                    index_k=torch.empty((2, 5, 4, 1, 128), dtype=torch.bfloat16),
-                    index_scales=torch.empty((2, 5, 4, 1), dtype=torch.float32),
-                    index_layer_indices=(0, 1),
-                    k_width=512,
-                    v_width=64,
-                    index_width=128,
-                )
-                pool._native_buffers = native
-                pool._native_infos = [SimpleNamespace(native_buffers=lambda: native)]
-                pool._use_npu_transfer_bindings = True
-                pool._init_npu_transfer_bindings()
-
-                def owner_ref(tensor):
-                    while tensor._base is not None:
-                        tensor = tensor._base
-                    return weakref.ref(tensor)
-
-                owners = [
-                    owner_ref(buffer)
-                    for buffer in (
-                        pool.k_buffer,
-                        pool.v_buffer,
-                        pool.index_k_buffer,
-                        pool.index_k_scale_buffer,
-                    )
-                ]
-                pool.release_memory_occupation()
-                for name in (
-                    "_npu_pool_bindings",
-                    "_npu_layer_bindings",
-                    "_npu_indexer_layer_bindings",
-                ):
-                    self.assertIsNone(getattr(pool, name), name)
-                self.assertTrue(all(ref() is None for ref in owners))
-                pool.resume_memory_occupation()
-                self.assertIs(
-                    pool._npu_layer_bindings[0]["host_k"].untyped_storage(),
-                    pool.k_buffer.untyped_storage(),
-                )
-                backup = pool._npu_pool_bindings[0][5]
-                self.assertIs(
-                    backup["host_k"].untyped_storage(),
-                    pool.index_k_buffer.untyped_storage(),
-                )
-                self.assertIs(
-                    backup["host_index_k_scale"].untyped_storage(),
-                    pool.index_k_scale_buffer.untyped_storage(),
-                )
-
     def test_release_resume_rebuilds_kv_split_buffers(self):
         pool = self._pool()
         self.addCleanup(pool.destroy)
@@ -2183,7 +2074,7 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
         with self.subTest("fp8 mirrors the packed k width"):
             pool = self._pool(packed_fp8=True)
             self.addCleanup(pool.destroy)
-            self.assertEqual(pool.get_mapping_lengths()[0], rows * 3 * 640 * 2)
+            self.assertEqual(pool.get_mapping_lengths()[:2], [rows * 3 * 640 * 2, 0])
         with self.subTest("without indexer mirrors"):
             pool = self._pool(indexer=False)
             self.addCleanup(pool.destroy)
