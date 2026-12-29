@@ -601,6 +601,9 @@ class HostKVCache(abc.ABC):
         if getattr(self, "_destroyed", False):
             return
         self._destroyed = True
+        # A failed registration can leave pins even without a live kv_buffer.
+        if isinstance(getattr(self, "allocator", None), HostTensorAllocator):
+            self.allocator.retry_pending_unregister(strict=False)
         buffers = getattr(self, "kv_buffer", None)
         if buffers is not None and self.pin_memory and (_is_cuda or _is_hip):
             if not isinstance(buffers, (list, tuple)):

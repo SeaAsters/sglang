@@ -148,6 +148,15 @@ class TestHostKVCache(CustomTestCase):
         )
 
     def test_resume_retains_partially_registered_buffer_until_retry(self):
+        pool = self.host_pool
+        self._check_pending_registration(pool.release_memory_occupation)
+        pool.resume_memory_occupation(pool.resume_budget())
+        self.assertIsNotNone(pool.alloc(self.page_size))
+
+    def test_destroy_retries_incomplete_registration(self):
+        self._check_pending_registration(self.host_pool.destroy)
+
+    def _check_pending_registration(self, cleanup):
         """Unregistering a failed chunked allocation can itself fail."""
         pool = self.host_pool
         pool.release_memory_occupation()
@@ -185,10 +194,8 @@ class TestHostKVCache(CustomTestCase):
                 pool.release_memory_occupation()
             self.assertIsNotNone(owners[0]())
             unregister.side_effect = lambda ptr: pinned.remove(ptr) or 0
-            pool.release_memory_occupation()
+            cleanup()
             self.assertFalse(pinned)
-        pool.resume_memory_occupation(pool.resume_budget())
-        self.assertIsNotNone(pool.alloc(self.page_size))
 
     def test_info_host_does_not_retain_owner_or_rebuild_pointer_tables(self):
         """Host construction preserves physical allocations without retaining pools."""

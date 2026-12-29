@@ -40,10 +40,12 @@ class HostTensorAllocator:
         self.dims = None
         self._pending_registration: torch.Tensor | None = None
 
-    def retry_pending_unregister(self) -> None:
-        if self._pending_registration is not None:
-            _cuda_host_unregister(self._pending_registration, strict=True)
-            self._pending_registration = None
+    def retry_pending_unregister(self, *, strict: bool = True) -> None:
+        buffer = self._pending_registration
+        if buffer is not None:
+            _cuda_host_unregister(buffer, strict=strict)
+            if not getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None):
+                self._pending_registration = None
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
