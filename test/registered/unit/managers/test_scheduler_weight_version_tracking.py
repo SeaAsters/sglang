@@ -681,7 +681,7 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
         manager = self._manager(Mock(), session=False)
         manager.memory_saver_adapter = Mock(enabled=False)
         pool = Mock()
-        pool.prepare_resume_memory_occupation.return_value = (4096, 0)
+        pool.resume_budget.return_value = (4096, 0)
         group = Mock()
         group.releasable_mha_pool.return_value = pool
         controller = SimpleNamespace(enable_storage=storage, mem_pool_host=group)
@@ -716,6 +716,7 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
                     ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
                 )
                 self.assertTrue(result.success)
+                self.assertFalse(result.kv_cache_released)
                 self.assertFalse(manager.kv_cache_released())
                 self.assertEqual(manager.offload_tags, {"kv_cache"})
                 manager.resume_memory_occupation(
@@ -741,6 +742,34 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
         self.assertFalse(manager.kv_cache_released())
         self.assertFalse(pool.mock_calls)
 
+    def test_direct_resume_waits_for_peer_cleanup_before_sampling(self):
+        manager, pool = self._hicache_manager()
+        resume = ResumeMemoryOccupationReqInput(tags=["kv_cache"])
+        with (
+            patch("torch.get_device_module"),
+            patch.object(
+                updater,
+                "control_request_all_gather_object",
+                side_effect=[[True, True], [True, True], [None, "peer unregister"]],
+            ),
+        ):
+            result = manager.release_memory_occupation(
+                ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
+            )
+        self.assertFalse(result.success)
+        self.assertTrue(result.kv_cache_released)
+        with patch.object(
+            updater,
+            "control_request_all_gather_object",
+            return_value=[None, "peer unregister"],
+        ):
+            result = manager.resume_memory_occupation(resume)
+        self.assertFalse(result.success)
+        self.assertTrue(manager.kv_cache_released())
+        pool.resume_budget.assert_not_called()
+        self.assertTrue(manager.resume_memory_occupation(resume).success)
+        self.assertFalse(manager.kv_cache_released())
+
     def test_hicache_failure_keeps_device_paused_across_ranks(self):
         release = ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
         resume = ResumeMemoryOccupationReqInput(tags=["kv_cache"])
@@ -764,6 +793,7 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
                     result = manager.release_memory_occupation(release)
                 self.assertFalse(result.success)
                 self.assertIn("unregister", result.message)
+                self.assertTrue(result.kv_cache_released)
                 self.assertTrue(manager.kv_cache_released())
                 self.assertTrue(manager.release_memory_occupation(release).success)
                 manager.memory_saver_adapter.pause.assert_called_once_with("kv_cache")
@@ -778,13 +808,17 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
                     with patch.object(
                         updater,
                         "control_request_all_gather_object",
-                        side_effect=[[None, None], [None, "peer budget"], [None, None]],
+                        side_effect=[
+                            [None, None],
+                            [None, None],
+                            [None, "peer budget"],
+                            [None, None],
+                        ],
                     ):
                         result = manager.resume_memory_occupation(resume)
                 self.assertFalse(result.success)
                 self.assertIn("budget", result.message)
                 self.assertTrue(manager.kv_cache_released())
-                self.assertEqual(pool.release_memory_occupation.call_count, 3)
                 self.assertEqual(manager.offload_tags, {"kv_cache"})
                 manager.memory_saver_adapter.resume.assert_not_called()
                 self.assertTrue(manager.resume_memory_occupation(resume).success)

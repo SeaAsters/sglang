@@ -418,9 +418,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.kv_buffer = None
         logger.info("Released HiCache MHA host pool (%d tokens).", self.size)
 
-    def prepare_resume_memory_occupation(self) -> tuple[int, int]:
-        # Complete a failed release before taking the per-host budget snapshot.
-        self.release_memory_occupation()
+    def resume_budget(self) -> tuple[int, int]:
         return host_memory_budget_plain_hugetlb(self.allocator, self._transfer_device)
 
     @synchronized

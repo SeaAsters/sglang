@@ -659,7 +659,9 @@ class SchedulerWeightUpdaterManager:
         if requested_kv and self._released_hicache is not None:
             _, error = _hicache_step(self._released_hicache.release_memory_occupation)
             if error:
-                return ReleaseMemoryOccupationReqOutput(success=False, message=error)
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False, message=error, kv_cache_released=True
+                )
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             assert_weight_cache_inactive("release_memory_occupation")
@@ -679,7 +681,11 @@ class SchedulerWeightUpdaterManager:
         # The verdict leaves on return; every peer that received the request must have released by then.
         control_request_barrier()
 
-        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+        return ReleaseMemoryOccupationReqOutput(
+            success=True,
+            message="Success",
+            kv_cache_released=self.kv_cache_released() if requested_kv else None,
+        )
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         tags = recv_req.tags
@@ -690,8 +696,11 @@ class SchedulerWeightUpdaterManager:
         scheduler = self.scheduler
         pool = self._released_hicache
         if GPU_MEMORY_TYPE_KV_CACHE in tags and pool is not None:
-            # Sample on all ranks before allocating. Rebuild before unpausing KV.
-            budget, error = _hicache_step(pool.prepare_resume_memory_occupation)
+            # A failed unregister may still own memory on a peer. Finish cleanup
+            # everywhere before sampling, then sample everywhere before allocating.
+            _, error = _hicache_step(pool.release_memory_occupation)
+            if not error:
+                budget, error = _hicache_step(pool.resume_budget)
             if not error:
                 _, error = _hicache_step(pool.resume_memory_occupation, budget)
                 if error:

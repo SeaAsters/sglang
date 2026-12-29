@@ -299,7 +299,7 @@ class TestMhaHostRelease(CustomTestCase):
         for cycle in range(2):
             if cycle:
                 pool.release_memory_occupation()
-                pool.resume_memory_occupation(pool.prepare_resume_memory_occupation())
+                pool.resume_memory_occupation(pool.resume_budget())
             host_ids = pool.alloc(device.page_size)
             for layer in range(device.layer_num):
                 k[layer].fill_(3 + layer + cycle)

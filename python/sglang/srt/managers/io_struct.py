@@ -2628,6 +2628,8 @@ class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str
+    # Host cleanup can fail after the KV gate has closed.
+    kv_cache_released: Optional[bool] = None
 
 
 class ResumeMemoryOccupationReqInput(BaseReq, kw_only=True):

@@ -124,6 +124,7 @@ class TestHostKVCache(CustomTestCase):
         self.assertIsNone(old())
         self.assertIsNone(pool.k_data_ptrs)
         self.assertIsNone(pool.v_data_ptrs)
+        self.assertEqual(pool.logical_size, 0)
         self.assertEqual(pool.available_size(), 0)
         self.assertIsNone(pool.alloc(self.page_size))
         ok, message = UnifiedRadixCache.attach_storage_backend(cache, "file")
@@ -135,6 +136,7 @@ class TestHostKVCache(CustomTestCase):
             pool.resume_memory_occupation((required - 1, 0))
         self.assertEqual(pool.available_size(), 0)
         pool.resume_memory_occupation((required, 0))
+        self.assertEqual(pool.logical_size, pool.size)
         self.assertEqual(pool.available_size(), pool.size)
         for view in pool.host_kv_data_refs:
             self.assertIs(view.untyped_storage(), pool.kv_buffer.untyped_storage())
@@ -175,17 +177,17 @@ class TestHostKVCache(CustomTestCase):
             unregister = driver.return_value.cudaHostUnregister
             unregister.return_value = 1
             with self.assertRaises(RuntimeError):
-                pool.resume_memory_occupation(pool.prepare_resume_memory_occupation())
+                pool.resume_memory_occupation(pool.resume_budget())
             self.assertEqual(pool.available_size(), 0)
             self.assertIsNotNone(owners[0]())
             self.assertEqual(pinned, {owners[0]().data_ptr()})
             with self.assertRaisesRegex(RuntimeError, "unregister"):
-                pool.prepare_resume_memory_occupation()
+                pool.release_memory_occupation()
             self.assertIsNotNone(owners[0]())
             unregister.side_effect = lambda ptr: pinned.remove(ptr) or 0
             pool.release_memory_occupation()
             self.assertFalse(pinned)
-        pool.resume_memory_occupation(pool.prepare_resume_memory_occupation())
+        pool.resume_memory_occupation(pool.resume_budget())
         self.assertIsNotNone(pool.alloc(self.page_size))
 
     def test_info_host_does_not_retain_owner_or_rebuild_pointer_tables(self):

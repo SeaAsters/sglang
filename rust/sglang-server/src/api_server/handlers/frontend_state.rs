@@ -290,31 +290,46 @@ impl Gate {
         }
     }
 
-    /// Record what a successful `effect` left behind, as the scheduler does:
-    /// a release that reports failure released nothing, a resume always
-    /// succeeds, and an end closes the session whatever it reports.
+    /// Keep probes out until the scheduler actually reopens the KV gate.
     fn settle(&mut self, effect: &GateEffect, reply: &[u8]) {
-        let succeeded = || {
-            rmp_serde::from_slice::<Verdict>(reply)
-                .map(|verdict| verdict.success)
-                .unwrap_or(false)
-        };
+        let verdict = || rmp_serde::from_slice::<Verdict>(reply).ok();
         match effect {
-            GateEffect::Release(tags) if succeeded() => self.released.extend(tags.iter().cloned()),
-            GateEffect::Resume(tags) => self.released.retain(|tag| !tags.contains(tag)),
-            GateEffect::BeginSession if succeeded() => self.weight_session = true,
+            GateEffect::Release(tags) => {
+                let Some(outcome) = verdict() else { return };
+                if outcome.success == Some(true) {
+                    self.released.extend(tags.iter().cloned());
+                }
+                // Host cleanup can fail after KV was paused. Conversely a
+                // successful no-op with the memory saver off leaves KV usable.
+                match outcome.kv_cache_released {
+                    Some(true) => {
+                        self.released.insert("kv_cache".into());
+                    }
+                    Some(false) => {
+                        self.released.remove("kv_cache");
+                    }
+                    None => {}
+                }
+            }
+            GateEffect::Resume(tags) if verdict().is_some_and(|v| v.success != Some(false)) => {
+                self.released.retain(|tag| !tags.contains(tag));
+            }
+            GateEffect::BeginSession if verdict().is_some_and(|v| v.success == Some(true)) => {
+                self.weight_session = true;
+            }
             GateEffect::EndSession => self.weight_session = false,
             _ => {}
         }
     }
 }
 
-/// The `success` a scheduler's `{success, message}` output reports.
-#[derive(serde::Deserialize)]
-struct Verdict {
-    success: bool,
-    #[serde(default, rename = "message")]
-    _message: String,
+/// Older schedulers acknowledged resume with a bare BaseReq.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Verdict {
+    pub(super) success: Option<bool>,
+    pub(super) message: String,
+    kv_cache_released: Option<bool>,
 }
 
 /// How a control request bears on inference while the local scheduler runs
@@ -552,12 +567,32 @@ mod tests {
             Some(InferenceBlocker::MemoryReleased)
         );
         // RL frameworks resume weights first, then the KV cache.
-        run(&state, resume(&["weights"]), Bytes::new()).await;
+        // A legacy resume replies with an empty array after the BaseReq header.
+        run(&state, resume(&["weights"]), Bytes::from_static(b"\x90")).await;
         assert_eq!(
             state.inference_blocker(),
             Some(InferenceBlocker::MemoryReleased)
         );
-        run(&state, resume(&["kv_cache", "cuda_graph"]), Bytes::new()).await;
+        run(&state, resume(&["kv_cache", "cuda_graph"]), reply(true)).await;
+        assert_eq!(state.inference_blocker(), None);
+
+        let outcome = |success: bool, released: bool| {
+            Bytes::from(rmp_serde::to_vec(&(success, "", released)).unwrap())
+        };
+        let kv = || GateEffect::Release(vec!["kv_cache".into()]);
+        run(&state, kv(), outcome(true, false)).await;
+        assert_eq!(state.inference_blocker(), None);
+        run(&state, release(), outcome(false, true)).await;
+        assert_eq!(
+            state.inference_blocker(),
+            Some(InferenceBlocker::MemoryReleased)
+        );
+        run(&state, resume(&["kv_cache"]), reply(false)).await;
+        assert_eq!(
+            state.inference_blocker(),
+            Some(InferenceBlocker::MemoryReleased)
+        );
+        run(&state, resume(&["kv_cache"]), reply(true)).await;
         assert_eq!(state.inference_blocker(), None);
     }
 

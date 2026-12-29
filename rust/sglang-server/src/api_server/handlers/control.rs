@@ -20,7 +20,7 @@ use crate::message::response::ResponseItem;
 use crate::message::types::ForwardedControlReq;
 use crate::utils::{environ, logging};
 
-use super::frontend_state::{GateEffect, RelayedEffect};
+use super::frontend_state::{GateEffect, RelayedEffect, Verdict};
 use super::generate::AbortEnding;
 use super::handle::{CoreHandle, translate_runtime_error};
 use super::health::health_check_timeout;
@@ -370,7 +370,7 @@ impl CoreHandle {
         what: &str,
         build: &RequestBuilder<'_>,
     ) -> Result<(), CoreError> {
-        let outcomes = self.control(build).await.decode::<MemoryOutcome>(what)?;
+        let outcomes = self.control(build).await.decode::<Verdict>(what)?;
         for outcome in outcomes {
             if outcome.success == Some(false) {
                 return Err(CoreError::Internal(outcome.message));
@@ -794,14 +794,6 @@ pub(crate) struct PdRoleSwitchOutcome {
 /// A scheduler output with no fields of its own (`BaseReq` only).
 #[derive(Debug, serde::Deserialize)]
 struct Ack {}
-
-/// Older schedulers acknowledged resume with a bare BaseReq.
-#[derive(Debug, serde::Deserialize)]
-struct MemoryOutcome {
-    success: Option<bool>,
-    #[serde(default)]
-    message: String,
-}
 
 /// The scheduler's `ProfileReqOutput`.
 #[derive(Debug, serde::Deserialize, PartialEq)]

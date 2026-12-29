@@ -886,16 +886,14 @@ class HostKVCache(abc.ABC):
 
     @synchronized
     def clear(self):
-        # A second flush cannot expose slots until their backing has been rebuilt.
-        capacity = 0 if self.memory_occupation_released else self.logical_size
-        self.free_slots = torch.arange(capacity, dtype=torch.int64)
+        self.free_slots = torch.arange(self.logical_size, dtype=torch.int64)
         # Keep freed chunks aside and consume them lazily from alloc() to avoid
         # concatenating a large free-list on every host-pool free.
         self.release_slots = []
         self.num_release_slots = 0
         # Per-slot flag used to detect double-free.
         # slot_used[k] is true if slot k is allocated.
-        self.slot_used = torch.zeros(capacity, dtype=torch.bool)
+        self.slot_used = torch.zeros(self.logical_size, dtype=torch.bool)
 
     def available_size(self):
         return len(self.free_slots) + self.num_release_slots
@@ -915,7 +913,8 @@ class HostKVCache(abc.ABC):
     @property
     def logical_size(self) -> int:
         """Slots the radix/controller layer sees: dcp_size of them share a row."""
-        return self.size * self.dcp_size
+        # A flush during sleep must not expose slots without backing.
+        return 0 if self.memory_occupation_released else self.size * self.dcp_size
 
     @property
     def logical_page_size(self) -> int:
