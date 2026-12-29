@@ -247,7 +247,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 self._native_buffers = buffer_info.buffers
                 self._native_infos = infos
                 native = self._native_buffers
-                self._v_dtype = self.dtype
                 if (
                     layout in ("page_first_kv_split", "layer_first_kv_split")
                     and self.dtype == torch.float8_e4m3fn
@@ -256,10 +255,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     and native.v.dtype == torch.bfloat16
                 ):
                     # ModelSlim MLA stores FP8 latent and BF16 RoPE separately.
-                    self._v_dtype = native.v.dtype
                     self._size_per_token = self.layer_num * (
                         self.kv_lora_rank * self.dtype.itemsize
-                        + self.qk_rope_head_dim * self._v_dtype.itemsize
+                        + self.qk_rope_head_dim * native.v.dtype.itemsize
                     )
                 if layout in ("page_first_kv_split", "layer_first_kv_split"):
                     self._draft_indexer_page_bytes = ()
@@ -283,6 +281,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         if native.index_scales is not None:
                             self._size_per_token += (
                                 native.index_scales.dtype.itemsize
+                                * self._index_scale_tail().numel()
                                 * index_layers
                                 // index_compress_ratio
                             )
@@ -473,7 +472,24 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             entries = self._draft_index_layers * index_page_size
             self._draft_indexer_page_bytes = (entries * width * key_dtype.itemsize,)
             if scale_dtype is not None:
-                self._draft_indexer_page_bytes += (entries * scale_dtype.itemsize,)
+                self._draft_indexer_page_bytes += (
+                    entries * self._index_scale_tail().numel() * scale_dtype.itemsize,
+                )
+
+    def _split_kv_spec(self) -> tuple[int, int, torch.dtype]:
+        # Preflight and (re)allocation must agree even when V is packed into K.
+        native = self._native_buffers
+        if self.dsa_kv_cache_store_fp8:
+            return native.k_width, 0, self.dtype
+        v_dtype = self.dtype
+        if native.v_width and native.v.dtype != native.k.dtype:
+            v_dtype = native.v.dtype
+        return self.kv_lora_rank, native.v_width, v_dtype
+
+    def _index_scale_tail(self) -> torch.Size:
+        # Token-wise scales have one element. MX scales have a block dimension.
+        scales = self._native_buffers.index_scales
+        return scales.shape[4:] if scales.ndim >= 6 else torch.Size((1,))
 
     def get_mapping_lengths(self) -> list[int]:
         if self.page_stride_bytes != self.page_bytes:
@@ -484,18 +500,11 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         ):
             return super().get_mapping_lengths()
         native = self._native_buffers
-        k_width = native.k_width if self.dsa_kv_cache_store_fp8 else self.kv_lora_rank
+        k_width, v_width, v_dtype = self._split_kv_spec()
+        rows = self.page_num * self.page_size * self.layer_num
         lengths = [
-            self.page_num
-            * self.page_size
-            * self.layer_num
-            * k_width
-            * self.dtype.itemsize,
-            self.page_num
-            * self.page_size
-            * self.layer_num
-            * self.qk_rope_head_dim
-            * self._v_dtype.itemsize,
+            rows * k_width * self.dtype.itemsize,
+            rows * v_width * v_dtype.itemsize,
         ]
         index_layers = len(native.index_layer_indices) + self._draft_index_layers
         if native.index_k is not None:
@@ -512,6 +521,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 self.page_num
                 * native.index_scales.shape[2]
                 * index_layers
+                * self._index_scale_tail().numel()
                 * native.index_scales.dtype.itemsize
             )
         return lengths
@@ -649,11 +659,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         """
         native = self._native_buffers
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
-        k_width = native.k_width if self.dsa_kv_cache_store_fp8 else self.kv_lora_rank
-        v_width = 0 if self.dsa_kv_cache_store_fp8 else native.v_width
-        v_dtype = self.dtype
-        if v_width and native.v.dtype != native.k.dtype:
-            v_dtype = native.v.dtype
+        k_width, v_width, v_dtype = self._split_kv_spec()
 
         reserve_mla_split_host_memory(
             num_pages=self.page_num,
@@ -709,9 +715,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         # Host-side mirror of the NPU quantized-Indexer scale cache.
         self.index_k_scale_buffer = None
         if native.index_scales is not None:
-            scale_tail = (
-                native.index_scales.shape[4:] if native.index_scales.ndim >= 6 else (1,)
-            )
+            scale_tail = self._index_scale_tail()
             if native.index_scales.numel() == 0:
                 self.index_k_scale_buffer = torch.empty(
                     (*indexer_dims, *scale_tail),
