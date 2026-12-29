@@ -213,11 +213,9 @@ class Memory(msgspec.Struct):
     ] = None
     release_hicache: A[
         bool,
-        "Release the HiCache host KV pool together with the KV cache during "
-        "release_memory_occupation, and rebuild it empty on resume. L2 remains "
-        "resident with DP replicas, pipeline parallelism, local DP control broadcast, "
-        "active L3 storage, unsupported layouts, storage-owned mappings, or "
-        "ACL and MemFabric NPU host allocators.",
+        "Release a standalone MHA HiCache host pool with the KV cache and "
+        "rebuild it empty on resume. Keep other layouts, storage-owned or "
+        "registered mappings, active L3 and independent control groups resident.",
     ] = False
     hicache_storage_prefetch_retry_poll_interval: A[
         int,

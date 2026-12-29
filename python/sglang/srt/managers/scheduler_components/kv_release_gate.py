@@ -23,9 +23,8 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from typing import Iterator, List, Set
+from typing import Callable, Iterator, List
 
-from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ContinueGenerationReqInput,
@@ -38,16 +37,15 @@ logger = logging.getLogger(__name__)
 
 
 class KVReleaseGate:
-    def __init__(self, *, offload_tags: Set[str]) -> None:
-        # Live view of the memory regions released through the admin API.
-        self._offload_tags = offload_tags
+    def __init__(self, is_released: Callable[[], bool]) -> None:
+        self._is_released = is_released
         # Inputs received while the KV cache was released, in arrival order.
         self._held: List = []
 
     @property
     def closed(self) -> bool:
         """Whether the KV cache is released, so no request may be scheduled."""
-        return GPU_MEMORY_TYPE_KV_CACHE in self._offload_tags
+        return self._is_released()
 
     def holds_inputs(self) -> bool:
         return bool(self._held)

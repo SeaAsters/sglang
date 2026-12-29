@@ -10,16 +10,12 @@ import weakref
 from functools import partial
 from types import SimpleNamespace
 
-import msgspec
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
-    KVScaleBuffers,
-    KVScaleLayout,
-    MambaStateBufferInfo,
     MLABufferInfo,
     MLASplitBuffers,
 )
@@ -46,9 +42,6 @@ from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKVPoolHost,
     get_mha_host_pool_cls,
 )
-from sglang.srt.mem_cache.pool_host.mha_mxfp8 import (
-    MHATokenToKVPoolMXFP8Host,
-)
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
@@ -60,70 +53,6 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestHostKVCache(CustomTestCase):
-    def _lifecycle_group(self):
-        return HostPoolGroup(
-            [
-                PoolEntry(
-                    PoolName.KV, self.host_pool, self.device_pool, lambda layer: layer
-                )
-            ]
-        )
-
-    @unittest.mock.patch(
-        "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
-    )
-    def test_unsupported_side_pool_keeps_whole_group_resident(self, _is_npu):
-        group = self._lifecycle_group()
-        side = DeepSeekV4PagedHostPool(
-            pool_name="c4",
-            device_buffers=[torch.zeros(4, 8, dtype=torch.uint8)],
-            item_bytes=8,
-            num_host_pages=4,
-            slot_page_size=2,
-            pin_memory=False,
-        )
-        group.add_entry(
-            PoolEntry(PoolName.DEEPSEEK_V4_C4, side, None, lambda layer: layer)
-        )
-        original = self.host_pool.kv_buffer
-        with self.assertLogs(
-            "sglang.srt.mem_cache.pool_host.group", level="WARNING"
-        ) as logs:
-            group.release_memory_occupation()
-        self.assertIn("DeepSeekV4PagedHostPool", logs.output[0])
-        group.resume_memory_occupation()
-        self.assertIs(self.host_pool.kv_buffer, original)
-        self.assertFalse(group.memory_occupation_released)
-
-    @unittest.mock.patch(
-        "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
-    )
-    def test_storage_attach_waits_for_host_memory_resume(self, _is_npu):
-        group = self._lifecycle_group()
-        attachment = unittest.mock.Mock()
-        attachment.attach.return_value = (True, "attached")
-        cache = SimpleNamespace(
-            enable_storage=True,
-            cache_controller=SimpleNamespace(mem_pool_host=group),
-            _storage_attachment=attachment,
-        )
-        original = self.host_pool.kv_buffer
-        UnifiedRadixCache.release_memory_occupation(cache)
-        self.assertIs(self.host_pool.kv_buffer, original)
-        cache.enable_storage = False
-        UnifiedRadixCache.release_memory_occupation(cache)
-        self.assertTrue(group.memory_occupation_released)
-        ok, message = UnifiedRadixCache.attach_storage_backend(cache, "file")
-        self.assertFalse(ok)
-        self.assertIn("Resume", message)
-        attachment.attach.assert_not_called()
-        UnifiedRadixCache.resume_memory_occupation(cache)
-        self.assertFalse(group.memory_occupation_released)
-        self.assertEqual(
-            UnifiedRadixCache.attach_storage_backend(cache, "file"), (True, "attached")
-        )
-        attachment.attach.assert_called_once()
-
     def setUp(self):
         self.page_size = 2
         # Small device pool is enough to construct the host pool.
@@ -154,29 +83,67 @@ class TestHostKVCache(CustomTestCase):
             write_back_staging=self.device_pool.hicache_write_back_staging,
         )
 
-    @unittest.mock.patch(
-        "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
-    )
-    def test_detached_storage_allocator_keeps_group_resident(self, _is_npu):
-        """Detaching L3 does not release handles owned by its allocator."""
+    def _kv_group(self, host):
+        return HostPoolGroup(
+            [PoolEntry(PoolName.KV, host, self.device_pool, lambda layer: layer)]
+        )
+
+    def test_release_requires_one_standalone_mha_pool(self):
         from sglang.srt.mem_cache.storage.umbp import umbp_host_allocator as umbp
 
-        group = self._lifecycle_group()
-        original = self.host_pool.kv_buffer
+        pool = self.host_pool
+        group = self._kv_group(pool)
+        self.assertIs(group.releasable_mha_pool(), pool)
         with unittest.mock.patch.object(umbp, "_import_umbp"):
             mori = umbp.UMBPHostTensorAllocator()
         for allocator in (common.ShmHostTensorAllocator(), mori):
             with (
                 self.subTest(allocator=type(allocator).__name__),
-                unittest.mock.patch.object(self.host_pool, "allocator", allocator),
-                self.assertLogs(
-                    "sglang.srt.mem_cache.pool_host.group", level="WARNING"
-                ),
+                unittest.mock.patch.object(pool, "allocator", allocator),
             ):
-                group.release_memory_occupation()
-                self.assertFalse(group.memory_occupation_released)
-                group.resume_memory_occupation()
-                self.assertIs(self.host_pool.kv_buffer, original)
+                self.assertIsNone(group.releasable_mha_pool())
+
+        # Even two ordinary MHA pools may share a single allocation domain.
+        group.add_entry(
+            PoolEntry(PoolName.SWA, pool, self.device_pool, lambda layer: layer)
+        )
+        self.assertIsNone(group.releasable_mha_pool())
+
+    def test_release_resume_rebuilds_mha_and_blocks_storage_until_ready(self):
+        pool = self.host_pool
+        cache = SimpleNamespace(
+            cache_controller=SimpleNamespace(mem_pool_host=self._kv_group(pool)),
+            _storage_attachment=unittest.mock.Mock(),
+        )
+        cache._storage_attachment.attach.return_value = (True, "attached")
+        old = weakref.ref(pool.kv_buffer)
+        pool.free(pool.alloc(self.page_size))
+        pool.release_memory_occupation()
+        pool.release_memory_occupation()
+        pool.clear()
+        self.assertIsNone(old())
+        self.assertIsNone(pool.k_data_ptrs)
+        self.assertIsNone(pool.v_data_ptrs)
+        self.assertEqual(pool.available_size(), 0)
+        self.assertIsNone(pool.alloc(self.page_size))
+        ok, message = UnifiedRadixCache.attach_storage_backend(cache, "file")
+        self.assertFalse(ok)
+        self.assertIn("Resume", message)
+
+        required = sum(pool.get_mapping_lengths())
+        with self.assertRaisesRegex(ValueError, "Not enough host memory"):
+            pool.resume_memory_occupation((required - 1, 0))
+        self.assertEqual(pool.available_size(), 0)
+        pool.resume_memory_occupation((required, 0))
+        self.assertEqual(pool.available_size(), pool.size)
+        for view in pool.host_kv_data_refs:
+            self.assertIs(view.untyped_storage(), pool.kv_buffer.untyped_storage())
+        slots = pool.alloc(self.page_size)
+        pool.resume_memory_occupation((required, 0))
+        self.assertEqual(pool.available_size(), pool.size - len(slots))
+        self.assertEqual(
+            UnifiedRadixCache.attach_storage_backend(cache, "file"), (True, "attached")
+        )
 
     def test_resume_retains_partially_registered_buffer_until_retry(self):
         """Unregistering a failed chunked allocation can itself fail."""
@@ -201,7 +168,6 @@ class TestHostKVCache(CustomTestCase):
             unittest.mock.patch.object(pool, "layout", "page_first"),
             unittest.mock.patch.object(pool, "pin_memory", True),
             unittest.mock.patch.object(pool.allocator, "allocate", allocate),
-            unittest.mock.patch.object(base, "_is_cuda", True),
             envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.override(1),
             unittest.mock.patch("torch.cuda.cudart") as driver,
         ):
@@ -209,240 +175,18 @@ class TestHostKVCache(CustomTestCase):
             unregister = driver.return_value.cudaHostUnregister
             unregister.return_value = 1
             with self.assertRaises(RuntimeError):
-                pool.resume_memory_occupation()
+                pool.resume_memory_occupation(pool.prepare_resume_memory_occupation())
             self.assertEqual(pool.available_size(), 0)
             self.assertIsNotNone(owners[0]())
             self.assertEqual(pinned, {owners[0]().data_ptr()})
+            with self.assertRaisesRegex(RuntimeError, "unregister"):
+                pool.prepare_resume_memory_occupation()
+            self.assertIsNotNone(owners[0]())
             unregister.side_effect = lambda ptr: pinned.remove(ptr) or 0
             pool.release_memory_occupation()
             self.assertFalse(pinned)
-        pool.resume_memory_occupation()
+        pool.resume_memory_occupation(pool.prepare_resume_memory_occupation())
         self.assertIsNotNone(pool.alloc(self.page_size))
-
-    def test_mxfp8_release_drops_scale_views_and_rebuilds_them(self):
-        scales = tuple(torch.empty((3, 4), dtype=torch.uint8) for _ in range(2))
-        info = msgspec.structs.replace(
-            self.device_pool.get_device_pool_infos()[0].buffer_info,
-            scales=KVScaleBuffers(
-                k=scales, v=scales, layout=KVScaleLayout.MXFP8_INTERLEAVED
-            ),
-        )
-
-        def cpu_staging(pool, *_):
-            pool.can_use_write_back_jit = True
-            pool.staging_page_capacity = 1
-
-        with (
-            unittest.mock.patch.object(
-                MHATokenToKVPoolMXFP8Host,
-                "_init_write_back_staging_buffers",
-                cpu_staging,
-            ),
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.pool_host.mha_mxfp8.can_use_write_back_jit_kernel",
-                return_value=True,
-            ),
-        ):
-            pool = MHATokenToKVPoolMXFP8Host(
-                info,
-                host_to_device_ratio=2,
-                host_size=0,
-                page_size=self.page_size,
-                layout="page_first",
-                pin_memory=False,
-                device_capacity_tokens=self.device_pool.size,
-                start_layer=self.device_pool.start_layer,
-                end_layer=self.device_pool.end_layer,
-            )
-        self.addCleanup(pool.destroy)
-
-        def owner_ref(tensor):
-            while tensor._base is not None:
-                tensor = tensor._base
-            return weakref.ref(tensor)
-
-        owners = [owner_ref(pool.k_scale_host), owner_ref(pool.v_scale_host)]
-        pool.release_memory_occupation()
-        self.assertIsNone(pool.k_scale_host_layers)
-        self.assertIsNone(pool.v_scale_host_layers)
-        self.assertTrue(all(ref() is None for ref in owners))
-        pool.resume_memory_occupation()
-        for views, buffer in (
-            (pool.k_scale_host_layers, pool.k_scale_host),
-            (pool.v_scale_host_layers, pool.v_scale_host),
-        ):
-            self.assertEqual(len(views), pool.layer_num)
-            self.assertTrue(
-                all(
-                    view.untyped_storage() is buffer.untyped_storage() for view in views
-                )
-            )
-
-    def test_resume_samples_all_ranks_before_allocating(self):
-        from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-        from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
-        from sglang.srt.managers.scheduler_components import weight_updater as updater
-
-        other = TestHostKVCache()
-        other.setUp()
-        self.addCleanup(other.host_pool.destroy)
-        pools = [self.host_pool, other.host_pool]
-        groups = [self._lifecycle_group(), other._lifecycle_group()]
-        requested = sum(self.host_pool.get_mapping_lengths())
-        available = [base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 2 * requested]
-        samples = []
-
-        def sample(**kwargs):
-            samples.append(available[0])
-            return available[0]
-
-        managers = []
-        for pool, group in zip(pools, groups):
-            rebuild = pool._rebuild_host_buffers
-
-            def allocate(rebuild=rebuild):
-                rebuild()
-                available[0] -= requested
-
-            pool._rebuild_host_buffers = allocate
-            cache = SimpleNamespace(
-                prepare_resume_memory_occupation=group.prepare_resume_memory_occupation,
-                resume_memory_occupation=group.resume_memory_occupation,
-            )
-            managers.append(
-                SimpleNamespace(
-                    offload_tags={GPU_MEMORY_TYPE_KV_CACHE},
-                    _hicache_release_pending=False,
-                    memory_saver_adapter=unittest.mock.Mock(enabled=False),
-                    scheduler=SimpleNamespace(
-                        tree_cache=cache, disaggregation_mode=None
-                    ),
-                )
-            )
-
-        request = ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
-        resume = updater.SchedulerWeightUpdaterManager.resume_memory_occupation
-        with (
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
-            ),
-            unittest.mock.patch.object(
-                updater,
-                "get_memory",
-                return_value=SimpleNamespace(release_hicache=True),
-            ),
-            updater.get_parallel().override(
-                pp_size=1, dp_size=1, attn_dp_enabled=False
-            ),
-            unittest.mock.patch.object(base, "ranks_per_host", return_value=2),
-            unittest.mock.patch.object(
-                base, "available_host_memory_bytes", side_effect=sample
-            ),
-            unittest.mock.patch.object(
-                updater, "control_request_all_gather_object"
-            ) as gather,
-        ):
-            for group in groups:
-                group.release_memory_occupation()
-
-            # Rank 0 samples, then rank 1 samples and allocates while rank 0
-            # waits at the barrier. Rank 0 must keep its earlier budget.
-            def peer(error):
-                gather.side_effect = lambda error: [error]
-                resume(managers[1], request)
-                return [error]
-
-            gather.side_effect = peer
-            resume(managers[0], request)
-            self.assertEqual(
-                samples, [base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 2 * requested] * 2
-            )
-            self.assertEqual(available[0], base.HICACHE_HOST_MEMORY_RESERVE_BYTES)
-            self.assertTrue(all(not manager.offload_tags for manager in managers))
-            # A repeated request still joins the barrier, without allocating.
-            resume(managers[0], request)
-            self.assertEqual(gather.call_count, 6)
-            self.assertEqual(len(samples), 2)
-
-    def test_resume_scope_checks_whole_group_budget(self):
-        group = self._lifecycle_group()
-        other = TestHostKVCache()
-        other.setUp()
-        self.addCleanup(other.host_pool.destroy)
-        group.add_entry(
-            PoolEntry(
-                PoolName.SWA, other.host_pool, other.device_pool, lambda layer: layer
-            )
-        )
-        requested = sum(self.host_pool.get_mapping_lengths())
-        with unittest.mock.patch(
-            "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
-        ):
-            group.release_memory_occupation()
-            with base.host_memory_budget_scope((2 * requested - 1, 0)):
-                with self.assertRaisesRegex(ValueError, "Not enough host memory"):
-                    group.resume_memory_occupation()
-            self.assertIsNotNone(self.host_pool.kv_buffer)
-            self.assertIsNone(other.host_pool.kv_buffer)
-            group.release_memory_occupation()
-            with base.host_memory_budget_scope((2 * requested, 0)):
-                group.resume_memory_occupation()
-        self.assertIsNotNone(other.host_pool.kv_buffer)
-        self.assertEqual(group.available_size(), self.host_pool.size)
-
-    def test_resume_budget_uses_backed_side_pool_of_logical_anchor(self):
-        logical = LogicalHostPool(self.host_pool.size, self.page_size)
-        group = HostPoolGroup(
-            [
-                PoolEntry(PoolName.KV, logical, None, lambda layer: layer),
-                PoolEntry(
-                    PoolName.SWA, self.host_pool, self.device_pool, lambda layer: layer
-                ),
-            ]
-        )
-        with unittest.mock.patch(
-            "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
-        ):
-            group.release_memory_occupation()
-        with unittest.mock.patch(
-            "sglang.srt.mem_cache.pool_host.group.host_memory_budget_plain_hugetlb",
-            return_value=(1024, 0),
-        ) as budget:
-            self.assertEqual(group.prepare_resume_memory_occupation(), (1024, 0))
-            budget.assert_called_once_with(
-                self.host_pool.allocator, torch.device("cpu")
-            )
-        group.entries = group.entries[:1]
-        self.assertIsNone(group.prepare_resume_memory_occupation())
-
-    def test_release_resume_drops_host_views_and_restores_capacity(self):
-        """Offloading the pool frees its host buffers; resume restores capacity."""
-        import weakref
-
-        buffer = weakref.ref(self.host_pool.kv_buffer)
-        self.host_pool.release_memory_occupation()
-        # Idempotent: a second release is a no-op, not a double free.
-        self.host_pool.release_memory_occupation()
-        self.assertIsNone(buffer())
-        self.assertIsNone(self.host_pool.kv_buffer)
-        self.assertIsNone(self.host_pool.host_kv_data_refs)
-        self.assertIsNone(self.host_pool.k_data_refs)
-        self.assertEqual(self.host_pool.free_slots.numel(), 0)
-        # A flush while offloaded must not expose unbacked slots.
-        self.host_pool.clear()
-        self.assertEqual(self.host_pool.available_size(), 0)
-        self.assertIsNone(self.host_pool.alloc(self.page_size))
-
-        self.host_pool.resume_memory_occupation()
-        self.host_pool.resume_memory_occupation()
-        self.assertIsNotNone(self.host_pool.kv_buffer)
-        self.assertEqual(self.host_pool.available_size(), self.host_pool.size)
-        self.assertIsNotNone(self.host_pool.alloc(self.page_size))
-        # Views must point into the new buffer, not the freed one.
-        self.assertIs(
-            self.host_pool.k_data_refs[0].untyped_storage(),
-            self.host_pool.kv_buffer.untyped_storage(),
-        )
 
     def test_info_host_does_not_retain_owner_or_rebuild_pointer_tables(self):
         """Host construction preserves physical allocations without retaining pools."""
@@ -555,6 +299,7 @@ class TestHostKVCache(CustomTestCase):
                     **host_inputs,
                 )
                 self.addCleanup(host.destroy)
+                self.assertIsNone(self._kv_group(host).releasable_mha_pool())
                 names = ("kv_buffer",) if mla else ("k_buffer", "v_buffer")
                 buffers = [
                     buffer
@@ -745,40 +490,7 @@ class TestHostKVCache(CustomTestCase):
                 ) // (pool.size + pool.page_size)
                 self.assertEqual(host.get_size_per_token(), expected_bytes)
                 if v_head_dim != 64:
-                    host.release_memory_occupation()
-                    k = torch.empty(32)
-                    with (
-                        unittest.mock.patch.dict(
-                            "sglang.srt.mem_cache.pool_host.mha.ALLOC_MEMORY_FUNCS",
-                            {
-                                "cpu": unittest.mock.Mock(
-                                    side_effect=[k, MemoryError("V buffer")]
-                                )
-                            },
-                        ),
-                        unittest.mock.patch.object(host, "pin_memory", True),
-                        unittest.mock.patch.object(base, "_is_cuda", True),
-                        unittest.mock.patch.object(
-                            base, "_cuda_host_unregister"
-                        ) as unregister,
-                    ):
-                        unregister.side_effect = [RuntimeError("unregister K"), None]
-                        with self.assertRaisesRegex(
-                            RuntimeError, "unregister K"
-                        ) as failure:
-                            host.resume_memory_occupation()
-                        self.assertIsInstance(
-                            failure.exception.__context__, MemoryError
-                        )
-                        self.assertEqual(host.available_size(), 0)
-                        host.release_memory_occupation()
-                        self.assertEqual(
-                            unregister.call_args_list,
-                            [unittest.mock.call(k, strict=True)] * 2,
-                        )
-                    self.assertIsNone(host.kv_buffer)
-                    host.resume_memory_occupation()
-                    self.assertEqual(host.available_size(), host.logical_size)
+                    self.assertIsNone(self._kv_group(host).releasable_mha_pool())
 
     def test_multiple_attention_rows_per_token(self):
         for rows_per_token in (1, 3):
@@ -1677,15 +1389,6 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
             pin_memory=False,
         )
         host = _make_indexer_host(stub, anchor, pin_memory=False, is_dummy=True)
-        for pool in (anchor, host):
-            pool.release_memory_occupation()
-            pool.clear()
-            self.assertEqual(pool.available_size(), 0)
-            with unittest.mock.patch.object(pool, "_rebuild_host_buffers") as rebuild:
-                pool.resume_memory_occupation()
-                rebuild.assert_not_called()
-            self.assertEqual(pool.available_size(), pool.logical_size)
-            self.assertIsNone(pool.kv_buffer)
         self.assertEqual(host.layer_num, 2)
         self.assertEqual(host.size, anchor.size)
         self.assertEqual(host.get_size_per_token(), 132 * 2)
@@ -2030,33 +1733,6 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             host_token_capacity=80,
         )
 
-    def test_release_resume_rebuilds_kv_split_buffers(self):
-        pool = self._pool()
-        self.addCleanup(pool.destroy)
-        k_buffer = weakref.ref(pool.k_buffer)
-        v_buffer = weakref.ref(pool.v_buffer)
-        index_buffer = weakref.ref(pool.index_k_buffer)
-        self.assertIsNotNone(pool.alloc(16))
-
-        pool.release_memory_occupation()
-        self.assertIsNone(k_buffer())
-        self.assertIsNone(v_buffer())
-        self.assertIsNone(index_buffer())
-        self.assertIsNone(pool.data_refs)
-        self.assertIsNone(pool.data_ptrs)
-        self.assertEqual(pool.available_size(), 0)
-
-        pool.resume_memory_occupation()
-        self.assertIsNotNone(pool.k_buffer)
-        self.assertIsNotNone(pool.v_buffer)
-        self.assertIsNotNone(pool.index_k_buffer)
-        self.assertEqual(pool.available_size(), pool.size)
-        # The rebuilt per-layer views address the new buffers.
-        self.assertTrue(pool.data_refs)
-        for view in pool.data_refs:
-            self.assertIs(view.untyped_storage(), pool.k_buffer.untyped_storage())
-        self.assertIsNotNone(pool.alloc(16))
-
     def test_kv_split_books_each_buffer_as_its_own_mapping(self):
         rows = 5 * 16
         with self.subTest("k, v and indexer mirrors"):
@@ -2074,7 +1750,7 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
         with self.subTest("fp8 mirrors the packed k width"):
             pool = self._pool(packed_fp8=True)
             self.addCleanup(pool.destroy)
-            self.assertEqual(pool.get_mapping_lengths()[:2], [rows * 3 * 640 * 2, 0])
+            self.assertEqual(pool.get_mapping_lengths()[0], rows * 3 * 640 * 2)
         with self.subTest("without indexer mirrors"):
             pool = self._pool(indexer=False)
             self.addCleanup(pool.destroy)
@@ -2206,78 +1882,6 @@ class TestStridedStateDetection(CustomTestCase):
         raw = torch.zeros(num_slots * envelope)
         view = torch.as_strided(raw, size=(num_slots, per_slot), stride=(envelope, 1))
         self.assertTrue(MambaPoolHost._slots_are_strided(view))
-
-
-class TestMambaHostPoolRelease(CustomTestCase):
-    """The Mamba host pool rebuilds its state buffers across an offload."""
-
-    SLOTS = 6
-
-    def test_release_resume_rebuilds_state_buffers(self):
-        target = MambaStateBufferInfo(
-            temporal=torch.randn(2, self.SLOTS, 2, 3),
-            conv=(torch.randn(2, self.SLOTS, 4, 5),),
-            extra_checkpoint_buffers=(
-                torch.empty(self.SLOTS, 3),
-                torch.empty(self.SLOTS, 5),
-            ),
-        )
-        host = MambaPoolHost(
-            target,
-            host_to_device_ratio=2,
-            host_size=0,
-            device_capacity=self.SLOTS,
-            layout="page_first",
-            pin_memory=False,
-        )
-        self.addCleanup(host.destroy)
-        temporal = weakref.ref(host.temporal_buffer)
-        conv = weakref.ref(host.conv_buffer[0])
-        self.assertIsNotNone(host.alloc(1))
-
-        host.release_memory_occupation()
-        host.clear()
-        self.assertIsNone(host.alloc(1))
-        self.assertIsNone(temporal())
-        self.assertIsNone(conv())
-        self.assertIsNone(host.kv_buffer)
-        self.assertEqual(host.available_size(), 0)
-
-        # Fail at the first convolution or the second extra state.
-        for fail_at in (2, 4):
-            allocated = []
-
-            def allocate(dims, *, dtype, **kwargs):
-                if len(allocated) + 1 == fail_at:
-                    raise MemoryError("host buffer")
-                allocated.append(torch.empty(dims, dtype=dtype))
-                return allocated[-1]
-
-            with (
-                self.subTest(fail_at=fail_at),
-                unittest.mock.patch.dict(
-                    "sglang.srt.mem_cache.pool_host.mamba.ALLOC_MEMORY_FUNCS",
-                    {"cpu": allocate},
-                ),
-                unittest.mock.patch.object(host, "pin_memory", True),
-                unittest.mock.patch.object(base, "_is_cuda", True),
-                unittest.mock.patch.object(base, "_cuda_host_unregister") as unregister,
-            ):
-                with self.assertRaisesRegex(MemoryError, "host buffer"):
-                    host.resume_memory_occupation()
-                self.assertEqual(
-                    [id(call.args[0]) for call in unregister.call_args_list],
-                    [id(tensor) for tensor in allocated],
-                )
-            self.assertIsNone(host.temporal_buffer)
-            self.assertIsNone(host.slot_state_buffers)
-            self.assertEqual(host.available_size(), 0)
-        host.resume_memory_occupation()
-        self.assertIsNotNone(host.temporal_buffer)
-        self.assertIsNotNone(host.conv_buffer[0])
-        self.assertIsNotNone(host.kv_buffer)
-        self.assertEqual(host.available_size(), host.size)
-        self.assertIsNotNone(host.alloc(1))
 
 
 if __name__ == "__main__":

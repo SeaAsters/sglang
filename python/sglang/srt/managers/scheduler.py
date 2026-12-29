@@ -3286,17 +3286,8 @@ class Scheduler(
     def maybe_init_kv_release_gate(self) -> None:
         """Hold generation and embedding inputs while the KV cache is released."""
         self.kv_release_gate: Optional[KVReleaseGate] = None
-        # PD decode can use a host pool just for retraction, without L2 caching.
-        # Match the two ways the cache registry initializes HiCache.
-        release_host = get_memory().release_hicache and (
-            self.enable_hierarchical_cache
-            or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-        )
-        if not (get_exec().features.enable_memory_saver or release_host):
-            return
-        self.kv_release_gate = KVReleaseGate(
-            offload_tags=self.weight_updater.offload_tags
-        )
+        if get_exec().features.enable_memory_saver or get_memory().release_hicache:
+            self.kv_release_gate = KVReleaseGate(self.weight_updater.kv_cache_released)
 
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:

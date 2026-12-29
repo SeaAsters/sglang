@@ -2487,7 +2487,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--release-hicache`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Release supported HiCache host pools with the KV cache during `release_memory_occupation` and restore them empty on resume. New requests wait for resume even without the device memory saver. Pools stay resident with independent DP replicas, pipeline parallelism, local DP control, active L3 storage, unsupported layouts, storage-owned mappings (including SHM and MORI), or ACL and MemFabric host allocators.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Release a standalone MHA host KV pool with <code>release_memory_occupation</code> and rebuild it empty on resume. New requests wait while the pool is released, even without the device memory saver. Mixed or shared pools, packed drafts, DCP, special layouts, storage-owned or ACL/MemFabric mappings, active L3, DP replicas, pipeline parallelism and local DP control keep the pool resident.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: bool</td>
     </tr>

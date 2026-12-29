@@ -61,7 +61,9 @@ def _scheduler(offload_tags: set) -> Scheduler:
     over a real pause state and a real gate on `offload_tags`."""
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.pause_state = PauseState()
-    scheduler.kv_release_gate = KVReleaseGate(offload_tags=offload_tags)
+    scheduler.kv_release_gate = KVReleaseGate(
+        lambda: GPU_MEMORY_TYPE_KV_CACHE in offload_tags
+    )
     scheduler.mm_feature_receive_budget = None
     scheduler.uocr_runtime = None
     scheduler.request_receiver = MagicMock()
@@ -122,46 +124,43 @@ class TestKVReleaseGate(CustomTestCase):
             _dispatched(scheduler), [release, flush, resume, late, batch, after]
         )
 
-    def test_host_only_release_holds_requests_until_resume(self):
-        """A late request can need a host checkpoint even with device KV resident."""
-        for hierarchical, backup in ((True, None), (False, "host_pool")):
+    def test_host_only_release_gates_actual_offload_including_decode_backup(self):
+        for hierarchical in (True, False):
             with (
-                self.subTest(hierarchical=hierarchical, backup=backup),
+                self.subTest(hierarchical=hierarchical),
                 published_topology(
                     enable_memory_saver=False,
-                    enable_hierarchical_cache=hierarchical,
                     release_hicache=True,
+                    enable_hierarchical_cache=hierarchical,
                     disaggregation_mode="null" if hierarchical else "decode",
-                    disaggregation_decode_retraction_backup=backup,
+                    disaggregation_decode_retraction_backup=None
+                    if hierarchical
+                    else "host_pool",
                 ),
             ):
                 tags = {GPU_MEMORY_TYPE_KV_CACHE}
                 scheduler = _scheduler(tags)
-                scheduler.weight_updater = SimpleNamespace(offload_tags=tags)
-                scheduler.enable_hierarchical_cache = hierarchical
+                released = False
+                scheduler.weight_updater = SimpleNamespace(
+                    kv_cache_released=lambda: released
+                )
                 scheduler.maybe_init_kv_release_gate()
-                request = _generate("late")
+                # A skipped host release must not stall an otherwise live worker.
+                first, late = _generate("first"), _generate("late")
+                gate = scheduler.kv_release_gate
+                self.assertEqual(list(gate.admit([first])), [first])
+                released = True
                 resume = ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
-                scheduler.request_receiver.recv_requests.return_value = [
-                    request,
-                    resume,
-                ]
-                scheduler.ingest_requests()
-                self.assertEqual(_dispatched(scheduler), [resume])
-
-                # A failed resume leaves KV in offload_tags until a successful retry.
-                scheduler.request_receiver.recv_requests.return_value = []
-                scheduler.ingest_requests()
-                self.assertEqual(_dispatched(scheduler), [resume])
-                tags.clear()
-                scheduler.ingest_requests()
-                self.assertEqual(_dispatched(scheduler), [resume, request])
+                self.assertEqual(list(gate.admit([late, resume])), [resume])
+                self.assertEqual(list(gate.admit([])), [])
+                released = False
+                self.assertEqual(list(gate.admit([])), [late])
 
     def test_a_held_request_can_still_be_aborted(self):
         """An abort applies now to the live requests and again behind the held
         request it names, so a request given up on does not run after the resume."""
         offload_tags = {GPU_MEMORY_TYPE_KV_CACHE}
-        gate = KVReleaseGate(offload_tags=offload_tags)
+        gate = KVReleaseGate(lambda: GPU_MEMORY_TYPE_KV_CACHE in offload_tags)
         held = _generate("held")
         abort = AbortReq(rid="held")
         unrelated = AbortReq(rid="other")
@@ -176,7 +175,7 @@ class TestKVReleaseGate(CustomTestCase):
     def test_a_health_check_is_not_held(self):
         """A canary is dropped, not held: replayed after the resume it would
         answer a check that already timed out."""
-        gate = KVReleaseGate(offload_tags={GPU_MEMORY_TYPE_KV_CACHE})
+        gate = KVReleaseGate(lambda: True)
 
         canary = _generate(f"{HEALTH_CHECK_RID_PREFIX}_1")
         self.assertEqual(list(gate.admit([canary])), [])

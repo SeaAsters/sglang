@@ -50,7 +50,10 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
+    host_memory_budget_plain_hugetlb,
+    host_memory_budget_scope,
     host_memory_preflight,
+    synchronized,
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -293,9 +296,6 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.head_num = buffer_info.head_num
         self.layer_num = self.target_layer_num + len(draft_buffer_infos)
         self._buffer_infos = infos
-        # Kept so a resume after release_memory_occupation() can rebuild the
-        # views and reuse (or re-prepare) the prepared write-back staging.
-        self._write_back_staging = write_back_staging
         self.head_group_num = head_group_num
         self.page_size = page_size
         self.page_unified_layout = page_unified_layout
@@ -337,11 +337,6 @@ class MHATokenToKVPoolHost(HostKVCache):
             )
         self._initialize_transfer_views(buffer_info, write_back_staging)
 
-    def _post_init_host_buffers(self) -> None:
-        # Host buffers were re-allocated: every per-layer view and pointer table
-        # points into the old (freed) buffers, so rebuild them.
-        self._initialize_transfer_views(self._buffer_infos[0], self._write_back_staging)
-
     def _initialize_transfer_views(self, buffer_info, write_back_staging) -> None:
         self.element_dim = self.head_num * self.head_dim
         self._init_device_row_stride((*self.device_k_buffers, *self.device_v_buffers))
@@ -359,7 +354,10 @@ class MHATokenToKVPoolHost(HostKVCache):
             )
         )
         self.load_block_quota = self._resolve_load_block_quota()
+        self._init_host_views()
+        self._init_write_back_staging_buffers(buffer_info, write_back_staging)
 
+    def _init_host_views(self) -> None:
         if self.layout == "page_unified":
             # No per-component per-layer view exists: a layer's K and V are
             # interleaved inside each head group's block. The page_unified
@@ -395,7 +393,38 @@ class MHATokenToKVPoolHost(HostKVCache):
             else None
         )
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
-        self._init_write_back_staging_buffers(buffer_info, write_back_staging)
+
+    @synchronized
+    def release_memory_occupation(self) -> None:
+        """Retire the host mirror while keeping device staging and indices intact."""
+        self.allocator.retry_pending_unregister()
+        if self.kv_buffer is None:
+            return
+        self.memory_occupation_released = True
+        self.clear()
+        self.k_data_ptrs = self.v_data_ptrs = None
+        self.host_kv_data_refs = self.k_data_refs = self.v_data_refs = None
+        # Keep ownership on failure so a retry can unregister the remaining ranges.
+        if self.pin_memory and (_is_cuda or _is_hip):
+            _cuda_host_unregister(self.kv_buffer, strict=True)
+        self.kv_buffer = None
+        logger.info("Released HiCache MHA host pool (%d tokens).", self.size)
+
+    def prepare_resume_memory_occupation(self) -> tuple[int, int]:
+        # Complete a failed release before taking the per-host budget snapshot.
+        self.release_memory_occupation()
+        return host_memory_budget_plain_hugetlb(self.allocator, self._transfer_device)
+
+    @synchronized
+    def resume_memory_occupation(self, budget: tuple[int, int]) -> None:
+        if not self.memory_occupation_released:
+            return
+        with host_memory_budget_scope(budget):
+            self._allocate_host_buffer()
+        self._init_host_views()
+        self.memory_occupation_released = False
+        self.clear()
+        logger.info("Restored HiCache MHA host pool (%d tokens).", self.size)
 
     def get_size_per_token(self):
         return (
@@ -1626,9 +1655,6 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
             allocator=self.allocator,
             registration_granularity_bytes=self.page_size * self._k_layout_dim(),
         )
-        # A failed V allocation must leave the registered K allocation
-        # reachable by the resume rollback.
-        self.kv_buffer = (k_buffer, None)
         v_buffer = alloc_func(
             v_dims,
             dtype=self.dtype,
