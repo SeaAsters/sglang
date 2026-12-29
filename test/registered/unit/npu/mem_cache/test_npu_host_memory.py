@@ -295,31 +295,31 @@ class TestMhaHostRelease(CustomTestCase):
                 self.assertIsNone(group.releasable_mha_pool())
         self.assertIs(group.releasable_mha_pool(), pool)
         k, v = device.get_hicache_transfer_buffers()
-        device_ids = torch.arange(device.page_size)
+        # Back up device page 2 and load into page 1. Page 0 is reserved.
+        target = torch.arange(device.page_size, 2 * device.page_size)
+        source = target + device.page_size
         for cycle in range(2):
             if cycle:
                 pool.release_memory_occupation()
                 pool.resume_memory_occupation(pool.resume_budget())
             host_ids = pool.alloc(device.page_size)
             for layer in range(device.layer_num):
-                k[layer].fill_(3 + layer + cycle)
-                v[layer].fill_(7 + layer + cycle)
+                k[layer, 2].fill_(3 + layer + cycle)
+                v[layer, 2].fill_(7 + layer + cycle)
             torch.npu.synchronize()
-            pool.backup_from_device_all_layer(
-                device, host_ids, device_ids, "kernel_ascend"
-            )
+            pool.backup_from_device_all_layer(device, host_ids, source, "kernel_ascend")
             torch.npu.synchronize()
             k.zero_()
             v.zero_()
             torch.npu.synchronize()
             for layer in range(device.layer_num):
                 pool.load_to_device_per_layer(
-                    device, host_ids, device_ids, layer, "kernel_ascend"
+                    device, host_ids, target, layer, "kernel_ascend"
                 )
             torch.npu.synchronize()
             for layer in range(device.layer_num):
-                self.assertTrue((k[layer, 0] == 3 + layer + cycle).all().item())
-                self.assertTrue((v[layer, 0] == 7 + layer + cycle).all().item())
+                self.assertTrue((k[layer, 1] == 3 + layer + cycle).all().item())
+                self.assertTrue((v[layer, 1] == 7 + layer + cycle).all().item())
 
 
 class TestReserveMlaSplit(CustomTestCase):
