@@ -192,7 +192,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         gather.start()
         self.addCleanup(gather.stop)
         override = get_parallel().override(
-            tp_rank=0, tp_size=1, pp_size=1, attn_dp_enabled=False
+            tp_rank=0, tp_size=1, pp_size=1, dp_size=1, attn_dp_enabled=False
         )
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
@@ -678,11 +678,12 @@ class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
 
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
     def test_independent_control_groups_keep_host_pools_resident(self):
-        for pp_size, local_dp in ((2, False), (1, True)):
+        for pp_size, dp_size, local_dp in ((2, 1, False), (1, 2, False), (1, 1, True)):
             with (
-                self.subTest(pp_size=pp_size, local_dp=local_dp),
+                self.subTest(pp_size=pp_size, dp_size=dp_size, local_dp=local_dp),
                 get_parallel().override(
                     pp_size=pp_size,
+                    dp_size=dp_size,
                     attn_dp_enabled=local_dp,
                     enable_dp_attention_local_control_broadcast=local_dp,
                 ),

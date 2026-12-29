@@ -213,22 +213,65 @@ class TestHostKVCache(CustomTestCase):
     @unittest.mock.patch(
         "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
     )
-    def test_detached_shm_allocator_keeps_group_resident(self, _is_npu):
-        from sglang.srt.mem_cache.pool_host.common import ShmHostTensorAllocator
+    def test_detached_storage_allocator_keeps_group_resident(self, _is_npu):
+        """Detaching L3 does not release handles owned by its allocator."""
+        from sglang.srt.mem_cache.storage.umbp import umbp_host_allocator as umbp
 
         group = self._lifecycle_group()
         original = self.host_pool.kv_buffer
-        with unittest.mock.patch.object(
-            self.host_pool, "allocator", ShmHostTensorAllocator()
-        ):
-            for _ in range(2):
-                with self.assertLogs(
-                    "sglang.srt.mem_cache.pool_host.group", level="WARNING"
-                ):
-                    group.release_memory_occupation()
+        with unittest.mock.patch.object(umbp, "_import_umbp"):
+            mori = umbp.UMBPHostTensorAllocator()
+        for allocator in (common.ShmHostTensorAllocator(), mori):
+            with (
+                self.subTest(allocator=type(allocator).__name__),
+                unittest.mock.patch.object(self.host_pool, "allocator", allocator),
+                self.assertLogs("sglang.srt.mem_cache.pool_host.group", level="WARNING"),
+            ):
+                group.release_memory_occupation()
                 self.assertFalse(group.memory_occupation_released)
                 group.resume_memory_occupation()
                 self.assertIs(self.host_pool.kv_buffer, original)
+
+    def test_resume_retains_partially_registered_buffer_until_retry(self):
+        """Unregistering a failed chunked allocation can itself fail."""
+        pool = self.host_pool
+        pool.release_memory_occupation()
+        owners = []
+        pinned = set()
+
+        def allocate(*args, **kwargs):
+            # Span two chunks without allocating a GiB for the fake driver.
+            buf = torch.empty(1, dtype=torch.uint8).expand(2**30 + 1)
+            owners.append(weakref.ref(buf))
+            return buf
+
+        def register(ptr, size, flags):
+            if pinned:
+                return 1
+            pinned.add(ptr)
+            return 0
+
+        with (
+            unittest.mock.patch.object(pool, "layout", "page_first"),
+            unittest.mock.patch.object(pool, "pin_memory", True),
+            unittest.mock.patch.object(pool.allocator, "allocate", allocate),
+            unittest.mock.patch.object(base, "_is_cuda", True),
+            envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.override(1),
+            unittest.mock.patch("torch.cuda.cudart") as driver,
+        ):
+            driver.return_value.cudaHostRegister.side_effect = register
+            unregister = driver.return_value.cudaHostUnregister
+            unregister.return_value = 1
+            with self.assertRaises(RuntimeError):
+                pool.resume_memory_occupation()
+            self.assertEqual(pool.available_size(), 0)
+            self.assertIsNotNone(owners[0]())
+            self.assertEqual(pinned, {owners[0]().data_ptr()})
+            unregister.side_effect = lambda ptr: pinned.remove(ptr) or 0
+            pool.release_memory_occupation()
+            self.assertFalse(pinned)
+        pool.resume_memory_occupation()
+        self.assertIsNotNone(pool.alloc(self.page_size))
 
     def test_mxfp8_release_drops_scale_views_and_rebuilds_them(self):
         scales = tuple(torch.empty((3, 4), dtype=torch.uint8) for _ in range(2))
@@ -342,7 +385,7 @@ class TestHostKVCache(CustomTestCase):
                 "get_memory",
                 return_value=SimpleNamespace(release_hicache=True),
             ),
-            updater.get_parallel().override(pp_size=1, attn_dp_enabled=False),
+            updater.get_parallel().override(pp_size=1, dp_size=1, attn_dp_enabled=False),
             unittest.mock.patch.object(base, "ranks_per_host", return_value=2),
             unittest.mock.patch.object(
                 base, "available_host_memory_bytes", side_effect=sample

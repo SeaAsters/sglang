@@ -7,6 +7,7 @@ a scheduler whose KV cache is released (#45773).
 
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -120,6 +121,26 @@ class TestKVReleaseGate(CustomTestCase):
         self.assertEqual(
             _dispatched(scheduler), [release, flush, resume, late, batch, after]
         )
+
+    def test_host_only_release_holds_requests_until_resume(self):
+        """A late request can need a host checkpoint even with device KV resident."""
+        tags = {GPU_MEMORY_TYPE_KV_CACHE}
+        scheduler = _scheduler(tags)
+        scheduler.weight_updater = SimpleNamespace(offload_tags=tags)
+        scheduler.enable_hierarchical_cache = True
+        with published_topology(
+            enable_memory_saver=False, enable_hierarchical_cache=True, release_hicache=True
+        ):
+            scheduler.maybe_init_kv_release_gate()
+            request = _generate("late")
+            resume = ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
+            scheduler.request_receiver.recv_requests.return_value = [request, resume]
+            scheduler.ingest_requests()
+            self.assertEqual(_dispatched(scheduler), [resume])
+            tags.clear()
+            scheduler.request_receiver.recv_requests.return_value = []
+            scheduler.ingest_requests()
+            self.assertEqual(_dispatched(scheduler), [resume, request])
 
     def test_a_held_request_can_still_be_aborted(self):
         """An abort applies now to the live requests and again behind the held
