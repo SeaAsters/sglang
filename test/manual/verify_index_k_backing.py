@@ -124,7 +124,7 @@ class TestBacking(unittest.TestCase):
             if number == fd:
                 raise OSError(errno.EIO, "late close error")
 
-        with patch.object(os, "close", late_error), self.assertRaises(OSError):
+        with patch.object(os, "close", late_error), self.assertLogs(level="WARNING"):
             host.destroy()
         other = os.open(os.devnull, os.O_RDONLY)
         try:
@@ -151,8 +151,12 @@ class TestBacking(unittest.TestCase):
                 host = self.make_pool(pinned=True)
                 fd, ptr = host.fd, host.k_buffer.data_ptr()
                 rt.fail = True
-                with self.assertRaises(RuntimeError):
-                    getattr(host, action)()
+                if action == "destroy":
+                    with self.assertLogs(level="WARNING"):
+                        host.destroy()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        host._allocate_host_buffer()
                 self.assertEqual(rt.live, {ptr})
                 self.assertEqual(host.k_buffer.data_ptr(), ptr)
                 os.fstat(fd)
@@ -176,12 +180,22 @@ class TestBacking(unittest.TestCase):
             patch.object(base.HostKVCache, "clear", side_effect=MemoryError("slots")),
         ):
             with self.subTest(fault=fault.attribute):
+                rt.live.clear()
                 with fault, self.assertRaises(MemoryError):
                     self.make_pool(pinned=True)
                 self.assertFalse(rt.live)
-                rt.live.clear()
 
     def test_device_pages(self):
+        self._round_trip()
+
+    def test_isolated_acl_control(self):
+        self._round_trip(reset_acl=True)
+
+    def _round_trip(self, reset_acl=False):
+        from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
+            lookup_host_dva,
+            uninitialize_host_memory,
+        )
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMHATokenToKOnlyPool,
         )
@@ -197,6 +211,8 @@ class TestBacking(unittest.TestCase):
             with self.subTest(layout=layout):
                 host = self.make_pool(layout=layout, pinned=True, allocator="default")
                 for step in range(4):
+                    if reset_acl and step:
+                        uninitialize_host_memory()
                     if step == 2:
                         with (
                             patch.object(
@@ -208,11 +224,27 @@ class TestBacking(unittest.TestCase):
                         ):
                             host._allocate_host_buffer()
                         self.assertIsNone(host.k_buffer)
+                        if reset_acl:
+                            uninitialize_host_memory()
                     if step == 3:
                         host.destroy()
                         host.destroy()
                     if step:
                         host._allocate_host_buffer()
+                    print(
+                        "STEP",
+                        layout,
+                        step,
+                        "ptr",
+                        hex(host.k_buffer.data_ptr()),
+                        "dva",
+                        hex(lookup_host_dva(host.k_buffer)),
+                        "pinned",
+                        host.k_buffer.is_pinned(),
+                        "reset",
+                        reset_acl,
+                        flush=True,
+                    )
                     self.assertEqual(host.k_data_ptrs.device.type, "npu")
                     self.assertEqual(host.k_device_ptrs.device.type, "npu")
                     self.assertEqual(
@@ -228,13 +260,17 @@ class TestBacking(unittest.TestCase):
                         device.zero_()
                         device[:PAGE].copy_(cpu[layer])
                     page = host.get_data_page(PAGE, flat=False)
+                    page.fill_(-1)
                     axes = page.transpose(0, 1) if layout == "page_first" else page
                     if layout == "page_first_direct":
                         axes = axes[0]
                     for layer, device in enumerate(host.device_k_buffers):
                         axes[layer].copy_(device[:PAGE])
                     torch.npu.synchronize()
-                    self.assertTrue(torch.equal(axes, cpu))
+                    self.assertTrue(
+                        torch.equal(axes, cpu),
+                        f"D2H step {step}: {int((axes != cpu).sum())} failed; first={axes.flatten()[:4]} expected={cpu.flatten()[:4]}",
+                    )
                     data = host.get_data_page(PAGE).clone()
                     host.k_buffer.zero_()
                     host.set_from_flat_data_page(2 * PAGE, data)
@@ -258,6 +294,8 @@ class TestBacking(unittest.TestCase):
                         )
                     trip_count += 1
                     del page, axes, out
+                if reset_acl:
+                    uninitialize_host_memory()
                 host.destroy()
         print("BF16 two-layer page round trips", trip_count)
         self.assertEqual(trip_count, 12)
